@@ -8,4 +8,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -j4 elfuse
-      - run: make test-elf-headers-host test-guest-env-host test-fork-ipc-protocol-host
+      - if: runner.arch == 'ARM64'
+        run: make test-elf-headers-host test-guest-env-host test-fork-ipc-protocol-host

@@ -10,4 +10,4 @@ Validated on an Apple Silicon Mac using only the new repository's source tree an
 
 The imported upstream test matrix was not rerun in full during extraction. Prebuilt upstream ELF/rootfs fixtures are intentionally absent, with source/rebuild instructions retained. This record does not imply application-specific numerical validation or a general Linux conformance result.
 
-The repository's optional workflow can repeat the native build and selected host checks. It runs only when manually dispatched. Local build outputs and verification logs are ignored rather than committed.
+The repository's optional workflow repeats the arm64 build; selected native host checks run when the runner architecture is ARM64. It runs only when manually dispatched. Local build outputs and verification logs are ignored rather than committed.
