@@ -1,0 +1,13 @@
+build/
+build-*/
+archive/
+externals/
+lib/modules/
+*.o
+*.bin
+__pycache__/
+.frama-c/
+.DS_Store
+tests/fixtures/rosetta/x86_64-*
+!tests/fixtures/rosetta/*.c
+.codebase-memory/

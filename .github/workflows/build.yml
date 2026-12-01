@@ -1,0 +1,11 @@
+name: macOS runtime build
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j4 elfuse
+      - run: make test-elf-headers-host test-guest-env-host test-fork-ipc-protocol-host

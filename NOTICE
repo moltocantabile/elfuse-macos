@@ -1,0 +1,6 @@
+elfuse for macOS
+Based on sysprog21/elfuse, Copyright 2026 elfuse contributors.
+https://github.com/sysprog21/elfuse
+Licensed under the Apache License, Version 2.0.
+This distribution includes local runtime modifications and an independent
+source packaging/build fallback. Original file notices are retained.
