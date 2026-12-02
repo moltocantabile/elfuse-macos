@@ -1,12 +1,12 @@
 # elfuse for macOS
 
-A reusable source snapshot of our modified [sysprog21/elfuse](https://github.com/sysprog21/elfuse) runtime. It runs Linux ELF programs on Apple Silicon through Hypervisor.framework, translates Linux system calls to macOS, and uses Apple's locally installed Rosetta for x86-64 guests. The Qt/Cocoa frontend lives separately in [qt-cocoa-bridge](https://github.com/moltocantabile/qt-cocoa-bridge).
+A macOS fork of the [sysprog21/elfuse](https://github.com/sysprog21/elfuse) runtime. It runs Linux ELF programs on Apple Silicon through Hypervisor.framework, translates Linux system calls to macOS, and uses Apple's locally installed Rosetta for x86-64 guests. The Qt/Cocoa frontend lives separately in [qt-cocoa-bridge](https://github.com/moltocantabile/qt-cocoa-bridge).
 
 This repository contains the complete runtime source, build system, source tests and upstream documentation. It builds independently of the originating application workspace. The extraction preserves upstream copyright and Apache-2.0 licensing. See [PROVENANCE.md](PROVENANCE.md) and [docs/local-changes.md](docs/local-changes.md).
 
 ## What we changed from upstream
 
-[Upstream elfuse](https://github.com/sysprog21/elfuse) supplies the Linux syscall translation, Hypervisor.framework execution engine and Rosetta hosting. Our work extends that foundation for large scientific executables and native desktop applications. The changes below describe our October 2026 source snapshot and subsequent local work; [PROVENANCE.md](PROVENANCE.md) records its source history.
+[Upstream elfuse](https://github.com/sysprog21/elfuse) supplies the Linux syscall translation, Hypervisor.framework execution engine and Rosetta hosting. Our work extends that foundation for large scientific executables and native desktop applications. The fork incorporates upstream main through November 28, 2026. The table describes our extensions. [Source history and upstream comparison](PROVENANCE.md)
 
 | Our modification | Implementation | Practical advantage |
 | --- | --- | --- |

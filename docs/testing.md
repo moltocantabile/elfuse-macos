@@ -205,6 +205,8 @@ What they do:
   assembled from the rebuilt binaries. It also runs as a lane of `make check`.
 - `make test-matrix`: cross-check `elfuse` (aarch64), QEMU (aarch64),
   and `elfuse` (x86_64-via-Rosetta) on overlapping corpora
+- `make bench`: performance benchmark suite (see Performance Benchmarks
+  below); `make bench-ci` is the strict variant (`BENCH_STRICT=1`)
 - `make verify`: every Frama-C WP proof target, one `frama-c` process each
   and parallel by default (`VERIFY_JOBS=1` for serial). Each target names a
   function set and discharges its obligations under `-wp-rte`; `mk/verify.mk`
@@ -249,6 +251,172 @@ or run all matrix modes back-to-back with `make test-matrix`.
 `make check` already runs the BusyBox applet suite as a second stage, so a
 green `make check` covers BusyBox validation. Use `make test-busybox` to
 iterate on a single applet failure without rerunning the unit suite.
+
+## Performance Benchmarks
+
+`make bench` runs `tests/bench-suite.sh`, a three-tier suite, and
+writes `build/bench-results.json`:
+
+- Tier 1, lmbench: `lat_syscall`
+  (null/read/write/stat/open) for syscall entry/forwarding cost,
+  `lat_proc` (fork, fork+execve) for process creation and the ELF-load
+  path, and `lat_fs -s 1024` (1 KiB create/delete only).
+
+- Tier 2, application workloads over the fixed corpus in
+  `tests/bench-corpus/` using Alpine fixture tools: `python3 -c pass`,
+  `git status`, `rg`, `zstd`, and `make`. `rg` searches 512 deterministic
+  copies of the source tree (~87 MiB, tens of thousands of files) and
+  `zstd` compresses a matching ~87 MiB input. The fixed sizes are chosen so
+  command startup and scheduler jitter don't dominate what would
+  otherwise be millisecond-scale workloads
+
+- Tier 3, real workloads, `elfuse-aarch64` only: one OCI image per
+  workload category of the real-workload syscall-frequency ranking, run
+  through `scripts/elfuse-oci.py` (python, node, c-compile, jvm; the
+  scripts are in `tests/bench-oci/`). The ranking's go row is left out,
+  because gofmt there can need more than the 64 threads elfuse gives a
+  process. Images are pinned by `linux/arm64`
+  manifest digest in `tests/bench-suite.sh`. The tier needs `crane` and
+  `umoci` on `PATH` and skips with a note without them, except under
+  `BENCH_STRICT=1`. `tests/bench-suite.sh -p` only pulls the images, which
+  CI does before it takes the exclusive host lock.
+
+Each metric runs warmup + timed iterations and reports the median plus
+raw samples. `scripts/bench-compare.py` diffs the results against
+`tests/bench-baseline.json` and exits non-zero on a metric regressing
+past the threshold (default +20%, `BENCH_REGRESSION_THRESHOLD`) or
+missing from the current run. `BENCH_REPORT_ONLY=1` downgrades both to a
+log-only signal; `--fail-on-missing` keeps a missing metric fatal even then.
+CI does not use the baseline. `.github/workflows/benchmark.yml` measures two builds in alternating rounds with `scripts/bench-paired.sh` (below): once when a pull request is opened as ready for review or a draft is marked ready, and again each time the `bench` label is added to an open pull request, draft or not, the merge ref against its first parent; after each push to `main`, the pushed commit against the one before it, plus Tier 3 on the head build; either (but not a `bench` label run) only when the change touches `src/`, `mk/`, `Makefile`, `tests/bench-*`, `tests/lib/`, `tests/fetch-fixtures.sh`, `scripts/bench-*`, `scripts/elfuse-oci.py` (Tier 3 runs through it) or the workflow; and on `workflow_dispatch`, any two commits, or with `aa` one commit on both sides to measure the noise, or with `pr` the pull request's current merge ref against its first parent, after which the run updates that pull request's comment, so a maintainer can refresh it after a push. Two `schedule` runs measure `main` with no comment, Tier 1 and Tier 2 only, and keep their artifacts 90 days instead of 14: a nightly A/A run of the `main` tip on both sides, whose artifacts keep the ratios of an unchanged build, second set included, as the data the thresholds are set from, and a weekly run of the `main` tip against the last `main` tip from 4 weeks earlier (`git rev-list -1 --first-parent --before='4 weeks ago'`), which shows a drift that each merge stays under. The threshold is the repository variable `BENCH_REGRESSION_THRESHOLD`; while it is unset no metric is judged slower or faster, and the run's job summary shows the ratios and intervals. A head build that loses a value still reads "lost on head" without a threshold, and that posts a comment, because it means the head failed where the base did not; the `lat_fs` metrics are the exception (below). A pull request's comment comes from `.github/workflows/bench-report.yml`, which takes only the measured values from the run and recomputes the verdicts with the default branch's reporter, so a pull request cannot change how it is judged; after a dispatch run with `pr`, the workflow's own comment job writes it, with the reporter of the ref the maintainer dispatched on. The runs of a pull request share one benchmark comment, which each later report updates in place, unless that comment reports a merge ref taken after its own. From a pull request run, a report that lists changes creates it when there is none; a clean report, or a run that failed or was cancelled without a report, creates it only for a run the `bench` label asked for (one created at or after the label was last added, while it is still on), and otherwise only updates an existing one. Once such a run has written the comment, or left it to a later merge ref's report, `bench-report.yml` takes the `bench` label off, so the label asks for one run, and adding it again measures again; a run created before the label was added, such as one still measuring the pull request as opened, leaves it on. A run whose jobs were all skipped (a draft, or a label other than `bench`) changes no comment. A push run comments on the merged pull request itself, in a comment of its own. Neither is a required check.
+
+A push run also adds points to the GitHub Pages dashboard of `sysprog21/elfuse-bench`: it pushes them to that repository's `main` branch through `benchmark-action/github-action-benchmark`, pinned to a commit. `scripts/bench-dashboard.py` turns the run's rounds into those points: for each Tier 1 and Tier 2 metric, the median of the head rounds under the metric's name, and the median of the base rounds under that name with ` (base)` appended, so a shift of the host shows as both series moving at the same merge; for each Tier 3 metric, its median in the head build's Tier 3 run. A side's median takes every round of that side with a value, so it can differ from the comparison's, which keeps only the rounds where both sides have one. As in the comparison, a zero value and a tier the round records as skipped count as missing, and a metric missing from every round of a side gets no point on that side. A run whose comparison did not complete adds no point. The job first fetches the dashboard's `data.js` and leaves out the metrics it already holds for the pushed commit, so a rerun adds only what an earlier attempt did not publish. A metric with only one of its two points there gets both again, so the head and base points of a merge come from one run; the page draws the later value of a point it holds twice. When the fetch fails, or returns a copy that raw.githubusercontent.com cached before the earlier attempt pushed (it keeps one for up to 5 minutes, and that attempt's own fetch can fill it), the rerun publishes the earlier attempt's points a second time. The page is the `index.html` on the `main` branch of `sysprog21/elfuse-bench`: the action's default page, edited to draw `X (base)` on the chart of `X` and to order each chart's commits by commit time. The action writes its own default page only when that file is missing. Commit times follow the order of `main` as long as each commit is newer than its parent, so a run that publishes late, or a rerun that adds a commit's missing points, stays before a later merge; a commit made while its committer's clock was wrong can still land out of place. The job pushes with the repository secret `ELFUSE_BENCH_TOKEN`, a token that can write to `sysprog21/elfuse-bench`; while that secret is unset, the job publishes nothing and passes.
+
+CI measures only the `elfuse-aarch64` column. `qemu-aarch64` (a real
+Linux kernel on the same silicon) and the optional `orbstack` column
+are static references, captured manually per the refresh procedure
+below.
+
+`BENCH_ENV=qemu-aarch64 make bench` produces the `qemu-aarch64`
+reference column; `BENCH_ENV=orbstack` runs the workloads inside the
+default OrbStack machine (Tier-2 tools must be installed there);
+On an aarch64 Linux host, where the make targets cannot build the macOS `elfuse` binary, install the Tier-2 tools (`python3`, `git`, `rg`, `zstd`, `make`) from the host distro and run `BENCH_ENV=native BENCH_BIN_DIR=/path/to/bench-bin bash tests/bench-suite.sh` directly, where `/path/to/bench-bin` holds the static aarch64 Linux `bench-timeit` that `make build/bench-timeit` builds. Tier 1 reads the lmbench binaries that `tests/fetch-fixtures.sh` builds into `externals/test-fixtures/aarch64-musl/lmbench/` (`LMBENCH_DIR` overrides the path) and skips with a note when they are missing.
+
+Do not edit `tests/bench-corpus/`: the corpus is part of the benchmark
+definition, and any change to it invalidates the baseline.
+
+### Manual / Ad-hoc Runs
+
+Prefer the Makefile targets (`bench` / `bench-ci`, `BENCH_ENV` picks the
+column) for a full run, since they build the prerequisites and wire up
+`ELFUSE`/`BENCH_BIN_DIR`. The commands below drive the same pieces
+directly, useful for iterating on one case or comparing an existing
+results file without rerunning everything.
+
+**Full suite with custom env/output:**
+
+```sh
+BENCH_ENV=elfuse-aarch64 BENCH_ITERATIONS=20 BENCH_WARMUP=3 \
+    bash tests/bench-suite.sh -o build/bench-results.json
+```
+
+`BENCH_ENV` selects the column (`elfuse-aarch64` default,
+`qemu-aarch64`, `orbstack`, `native`); the CI variant just adds
+`BENCH_STRICT=1` (fetch fixtures on demand, fail hard instead of
+skipping Tier 2 when they're missing).
+
+**One Tier-1 benchmark without the suite harness:**
+
+```sh
+tests/fetch-fixtures.sh                # builds the lmbench fixtures once
+env ENOUGH=100000 ./build/elfuse \
+    externals/test-fixtures/aarch64-musl/staticbin/bin/busybox \
+    sh -c '"$0" "$@"; exit $?' \
+    externals/test-fixtures/aarch64-musl/lmbench/lat_syscall -N 5 null
+```
+
+**One Tier-2 workload's wall-clock cost:**
+
+```sh
+./build/elfuse --sysroot externals/test-fixtures/rootfs \
+    ./build/bench-timeit /bin/busybox true
+```
+
+**Compare an existing results file against baseline without rerunning:**
+
+```sh
+python3 scripts/bench-compare.py --results build/bench-results.json \
+    --baseline tests/bench-baseline.json --threshold 0.20 \
+    --report-json build/bench-pr-report.json
+```
+
+Add `--report-only` (or `BENCH_REPORT_ONLY=1`) to print regressions
+without a non-zero exit. Any file matching the schema in
+`tests/bench-suite.sh`'s header works, including one captured with
+`BENCH_ENV=qemu-aarch64`/`orbstack`/`native`.
+
+**Measure two builds in alternating rounds:**
+
+```sh
+scripts/bench-paired.sh build/base-elfuse build/elfuse build/bench-paired
+```
+
+It stages the Tier-2 sysroot once with the head build (`tests/bench-suite.sh -s`), or takes the one named by `BENCH_PAIRED_STAGE`, the file `-s` wrote (`benchmark.yml` stages it under the shared host lock), then runs one discarded round per side, then `BENCH_PAIRS` (default 6) pairs of base and head rounds of Tier 1 and Tier 2 at one sample each, and ends with the `bench-compare.py --paired` table below. The output directory gets `base-N.json`, `head-N.json` and `report.json`; `BENCH_PAIRED_OCI=1` adds `head-oci.json`, a Tier-3-only run of the head build that the comparison does not read. Odd pairs run base first and even pairs head first, so an effect of running second does not move every ratio the same way. Each round attaches the staged image with its own shadow file (`hdiutil attach -shadow`) and passes it through `BENCH_SYSROOT`, then discards the shadow file, so what one round's Tier-2 workloads write into the sysroot is gone in the next round. Before and after each round, `build/bench-calib` (`make build/bench-calib`) times a fixed single-threaded loop on the host. A P-core slows down once three or more P-cores are busy (about 12% on the CI M4), so when the four readings of a pair spread by more than `BENCH_CALIB_SPREAD`, the pair is measured again in the same order, unless that rerun and the pairs still to come, each as long as this pair took, would end `BENCH_RERUN_DEADLINE` seconds or more after the start; such a pair is kept and marked. A reading is the lower of two calls of `BENCH_CALIB` `BENCH_CALIB_GAP` seconds apart, taken before and after each round. Each round's `meta` records `calib_us` (its two readings), `reruns` and `calib_unsteady`. When a metric reads `slower` or `faster` at `BENCH_FLAG_THRESHOLD` (default 0), the script measures `BENCH_PAIRS` more pairs of only those metrics (`BENCH_METRICS`, written to `flagged`), into `confirm-base-N.json` and `confirm-head-N.json`, and writes `report.json` again with that second set. `benchmark.yml` sets `BENCH_FLAG_THRESHOLD` to 0 for a `pull_request` run and an A/A run (the nightly one or an `aa` dispatch), because a run from a fork may not get the repository variable and an A/A run keeps its second set as data for the thresholds, and for the weekly run, so that its report, kept 90 days, can be judged at a threshold set later; the other runs get `report`, the threshold of the verdicts, and measure no second set while the repository variable is unset. The first `report.json` is written before the second set starts. The second set is best effort: when one of its rounds or its comparison fails, or it stops before its first pair, the script writes `report.json` again with `confirm_missing` set to `failed` or `out of time` and goes on to Tier 3. A failing round of the first set ends the script before Tier 3, so `head-oci.json` is then missing. No pair of the second set is started that would end at or past `BENCH_CONFIRM_DEADLINE` seconds after the start: pair 1 taking as long as the last pair of the first set, which ran every metric, and a later pair with the pairs after it, each as long as the last one. A set cut after one or more pairs is written to `report.json` with the pairs it has, and below 6 pairs it confirms no verdict: a metric that reads `slower` or `faster` at the configured threshold reads `not confirmed` instead, or `lost on head` where the second set's head lost a value. The deadline is the same whether or not Tier 3 runs. On the first CI run the first set ended about 774 s after the start (12.9 min for 14 rounds), which left the second set about 306 s before the default deadline: 6 pairs fit while a pair of the flagged metrics, its calibration readings and image attaches included, takes under about 51 s. When a pair takes longer the set is cut, and a metric that reads `slower` at the configured threshold then reads `not confirmed`. A pair of the second set is measured again on the same calibration rule, against `BENCH_CONFIRM_DEADLINE` instead of `BENCH_RERUN_DEADLINE`. The script detaches and deletes the staged image on exit.
+
+**Compare two builds measured in alternating rounds:**
+
+```sh
+python3 scripts/bench-compare.py --paired --threshold 0.05 \
+    --base build/base-1.json build/base-2.json ... \
+    --head build/head-1.json build/head-2.json ...
+```
+
+Each file is one `tests/bench-suite.sh` run, and the Nth base file pairs with the Nth head file. Per metric it prints the number of rounds that lost only the base or only the head value (a zero value counts as missing; a negative value makes the round file invalid, which exits 2), the median of each side, the median of the head/base ratios and, from 6 usable pairs on, a distribution-free 95% interval of that median: the k-th smallest and k-th largest ratio, with k the largest order whose binomial coverage stays at 95% or more (the smallest and largest from 6 to 8 pairs). No such interval exists below 6 pairs. The 95% coverage assumes the pair ratios are independent draws with a common median; alternating rounds on one machine can share drift or machine state, and then the interval misses more often than 5%. Each interval is also a separate 95% statement, so in a run of m metrics with no change, the chance that some interval excludes 1 is about 1 - 0.95^m (64% at m = 20), and the threshold and the second set below filter those out. The A/A calibration in #503 therefore sets the threshold from the largest per-run |ratio - 1| across all metrics, not from the spread of one metric. Treat a lone verdict, especially at 6 to 8 pairs, as advisory. A metric that lost a head value in any round is `lost on head`, with the statistics of its remaining pairs, except `lmbench.lat_fs.create` and `lmbench.lat_fs.delete`: they time out in 25% to 50% of attempts on the CI host, so while some pair is left they get `no verdict` from 6 usable pairs on and `too few pairs` below that, lost head value or not; a head that loses them in every round the base measured is still `lost on head`. A round whose `meta.oci_skipped` or `meta.applications_skipped` says it skipped the metric's tier counts as having no value in that tier, even when it carries one. A pair whose two rounds both skipped the tier drops out; a head-only skip is `lost on head` whatever the base round holds, because a broken head checkout can cause the skip (a missing `build/bench-timeit` or a failed OCI pull), and so is a head round that ran the tier without a value next to a base round that skipped it. A round where both sides lost the value (`ERR`, zero, or missing from a tier both rounds ran) drops out too, because the base build failed there as well. A round file with no metric exits 2. Otherwise a metric with no usable pair is `no result` and one with fewer than 6 is `too few pairs`. The rest are `slower` or `faster` only when the interval excludes 1 and the median is past the threshold, except `applications.make_ms`, which gets `no verdict` because its samples jump between two levels inside one run. The threshold is symmetric in percentage change, not in speed: at 0.20, `slower` needs a median ratio above 1.20 and `faster` one below 0.80, which is a 1.25x speedup; the static mode uses the same rule. Paired mode has no default threshold: with neither `--threshold` nor `BENCH_REGRESSION_THRESHOLD` (a blank value counts as unset), every such metric shows `no threshold` with its ratio and interval. A `slower` or `faster` verdict stands only when a second set of pairs, given as `--confirm-base` and `--confirm-head`, gives the same verdict for that metric; otherwise it reads `not confirmed`. A metric whose second set's head lost a value reads `lost on head`, whatever the first set gave. Without a second set, as in the command above, such a metric reads `not confirmed (no second set)`; `scripts/bench-paired.sh` measures both sets. A report without one can say why in `confirm_missing`: `not flagged` when `--flagged` listed no metric, or `failed` or `out of time`, given as `--confirm-missing`. Such a metric then reads `not confirmed (not flagged)`, `not confirmed (second set failed)` or `not confirmed (second set out of time)`, and a metric a second set left out reads `not confirmed (not flagged)`. A second set holds every metric that the first reads `slower` or `faster` at `--flag-threshold` (below), so one its rounds hold no value for, as in a tier they all skipped, reads `not confirmed (second set -, no result)`; a round of it that holds no metric, as when every flagged metric is in a tier it skipped, exits 2 like any round file with no metric, which `scripts/bench-paired.sh` then records as `failed`. A failed second set makes `scripts/bench-report.py` print `changes`, and its comment says so, with or without a threshold. If the two sets were independent, a metric with no change would pass both by chance with a probability of about 0.05%, before the threshold (at 6 pairs, an interval lies wholly above 1 with a probability of 1/64, and wholly below 1 with the same); two sets measured minutes apart on one machine can share drift, so the A/A runs measure the real rate. `--flagged FILE` writes the metrics of the first set that read `slower` or `faster` at `--flag-threshold` (a fraction, default 0, which flags every verdict any threshold gives; `none`, which flags no metric; or `report`, the threshold of the verdicts, which flags no metric while it is unset), one per line, to be measured again in a second set; `applications.make_ms`, the `lat_fs` metrics and a metric that reads `lost on head` are never among them. Every metric of the second set has to be in the first. Paired mode exits 0 on valid input. It exits 2 on more than 32 rounds per side, on rounds whose `meta.env` differ, on more than 256 metrics or a metric name the reporter rejects, and when the `--report-json` report would exceed 64 KiB. `--paired` does not take `--results`, `--baseline` or `--fail-on-missing`. `--report-json` writes the per-round values, with `"skipped"` for a round that skipped the tier and the second set under `confirm`, which `scripts/bench-report.py` renders as a Markdown table after it recomputes the verdicts from those values; a report over 64 KiB exits 2 without writing the file.
+
+**Promote a captured results file into the baseline:**
+
+```sh
+python3 scripts/bench-promote.py --results build/bench-results.json \
+    --baseline tests/bench-baseline.json
+```
+
+**Environment variables** (all optional; defaults shown):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BENCH_ENV` | `elfuse-aarch64` | column: `elfuse-aarch64` \| `qemu-aarch64` \| `orbstack` \| `native` |
+| `BENCH_ITERATIONS` | `10` | timed Tier-2 samples per metric |
+| `BENCH_WARMUP` | `2` | discarded leading Tier-2 samples per metric |
+| `BENCH_LMBENCH_REPS` | `1` | lmbench `-N` repetitions per Tier-1 outer sample; outer samples provide the median |
+| `BENCH_LMBENCH_RETRIES` | `1` | extra attempts for a failed/hung Tier-1 benchmark before its `ERR` row |
+| `BENCH_LMBENCH_TIMEOUT` | `60` | per-lmbench-invocation timeout in seconds |
+| `BENCH_LMBENCH_ENOUGH` | `100000` | lmbench `ENOUGH` (us per timing interval); empty restores lmbench auto-calibration |
+| `LMBENCH_DIR` | fixtures `aarch64-musl/lmbench` | directory holding the lmbench fixture binaries |
+| `BENCH_STRICT` | `0` | `1` = missing fixtures are fatal and fetched on demand (what `bench-ci` sets) |
+| `ELFUSE` | `build/elfuse` | elfuse binary driving the elfuse-aarch64 column |
+| `BENCH_BIN_DIR` | `build/` | directory holding `bench-timeit`; the make targets pass `$(TEST_DIR)`, so a prebuilt `GUEST_TEST_BINARIES` tree has to ship `bin/bench-timeit` (`make bench` skips Tiers 2 and 3 without it, `make bench-ci` fails) |
+| `TEST_TIMEOUT` | `120` | per-invocation timeout in seconds |
+| `BENCH_PREP_TIMEOUT` | `900` | timeout in seconds for the untimed Tier-2 corpus preparation inside a guest or machine |
+| `BENCH_LMBENCH` | `1` | `0` skips Tier 1 |
+| `BENCH_APPS` | `1` | `0` skips Tier 2; `-s` stages the Tier-2 sysroot anyway |
+| `BENCH_OCI` | `1` | `0` skips Tier 3 |
+| `BENCH_METRICS` | unset | space-separated metric names as the comparison flattens them (`lmbench.lat_syscall.null`, `applications.zstd_ms`, `oci.jvm_ms`); only those run, a tier with none of them is left out without a skipped mark, and an unknown name exits 2 |
+| `BENCH_SYSROOT` | unset | `elfuse-aarch64` only: a Tier-2 sysroot staged by `tests/bench-suite.sh -s`, used as is instead of staging a new one |
+| `BENCH_PAIRS` | `6` | pairs `scripts/bench-paired.sh` measures, 6 to 32: below `MIN_PAIRS` in `scripts/bench-compare.py` no metric gets a verdict, above `MAX_ROUNDS` it exits 2 |
+| `BENCH_CONFIRM_DEADLINE` | `1080` | seconds after the start of `scripts/bench-paired.sh` by which its second set is expected to end, so Tier 3 still fits in the 25 minute measurement step of `benchmark.yml`; a pair of the second set is not started when it, with the pairs still to come, would reach it (pair 1 taking as long as the last pair of the first set), and not measured again when the rerun, with the pairs still to come, would reach it |
+| `BENCH_FLAG_THRESHOLD` | `0` | threshold at which `scripts/bench-paired.sh` measures a metric again: a fraction in digits (`0.05`), `none` for no second set, or `report` for the threshold of the verdicts, which `scripts/bench-compare.py` reads from `BENCH_REGRESSION_THRESHOLD` |
+| `BENCH_PAIRED_OCI` | `0` | `1` = `scripts/bench-paired.sh` also runs Tier 3 on the head build |
+| `BENCH_PAIRED_STAGE` | unset | a file written by `tests/bench-suite.sh -s`; `scripts/bench-paired.sh` uses its sysroot instead of staging one, then detaches it and removes the image |
+| `BENCH_PAIRED_SUITE` | `tests/bench-suite.sh` | suite `scripts/bench-paired.sh` runs; `tests/test-bench-paired.sh` points it at a stub |
+| `BENCH_CALIB` | `build/bench-calib` | calibration loop `scripts/bench-paired.sh` runs around each round |
+| `BENCH_CALIB_SPREAD` | `0.06` | largest (max - min) / min of a pair's four calibration readings (one before and one after each round) before the pair is measured again |
+| `BENCH_RERUN_DEADLINE` | `900` | seconds after the start by which the last pair of the first set of `scripts/bench-paired.sh` is expected to end; no rerun is made that would reach it |
+| `BENCH_CALIB_GAP` | `1` | seconds between the two calls of `BENCH_CALIB` that make one reading |
+| `BENCH_OCI_PULL_TIMEOUT` | `900` | timeout in seconds for one untimed Tier-3 image pull |
+| `ELFUSE_OCI_STORE` | `~/.local/share/elfuse/oci` | image store Tier 3 pulls into |
+| `BENCH_QEMU_NULL_CEILING` | `180` | ns/op; the qemu boot-calibration probe reboots the VM above this (efficiency-core placement) |
+| `BENCH_QEMU_BOOT_RETRIES` | `2` | qemu boot-calibration retry attempts before proceeding with a warning |
+| `BENCH_REGRESSION_THRESHOLD` | `0.20` | fractional regression that fails `bench-compare.py`; with `--paired`, the change a verdict needs, with no default, also for the `bench-report.py` comment on a paired report |
+| `BENCH_REPORT_ONLY` | unset | `1` = `bench-compare.py` reports regressions but exits 0 |
 
 ## Test Matrix
 
@@ -489,7 +657,11 @@ environment hook, read once and with no effect at all when unset:
 | `ELFUSE_DIR_BACKING_FAULT=N` | the union drain fails with `ENOMEM` once it has buffered N names | `test-dir-backing-drain-error` |
 | `ELFUSE_DIR_PRIMARY_READ_FAULT=N` | `readdir` on the synthetic stream fails with `EIO` after N entries | `test-dir-primary-read-error` |
 | `ELFUSE_DIR_UNION_BACKING_DELAY_US=N` | widens the window between pinning a directory stream and looking its backing up | `test-dir-union-fd-reuse` |
+| `ELFUSE_EXIT_SKIP_REGISTRY=1` | sends each exit's SIGCHLD record without the lifecycle registry, as when it cannot be opened | `test-sigchld-exit-fallback` |
 | `ELFUSE_FD_IDENTITY_WINDOW_US=N` | widens the window between reading a descriptor's stamp and pinning its host fd | `test-fstatfs-fd-identity` |
+| `ELFUSE_FUSE_OPEN_LOCK_DELAY_US=N` | holds a FUSE open inside its session lock after the descriptor is allocated, where a concurrent lookup waits on that lock with `fuse_lock` held | `test-fuse-open-lock` |
+| `ELFUSE_SIGCHLD_DECIDE_DELAY_US=N` | holds an exiting child N microseconds between reading its parent's and adopter's flag files and appending its SIGCHLD records, N parsed as for `ELFUSE_SIGNAL_DRAIN_DELAY_US` | `test-sigchld-exit-race` |
+| `ELFUSE_SIGNAL_DRAIN_DELAY_US=N` | holds each drain of the signal transport that a SIGUSR2 starts for N microseconds, N being the value's leading decimal number (no effect unless it is from 1 to 999999), as if the sender's SIGUSR2 arrived late | `test-sigchld-late-drain` |
 | `ELFUSE_USBDEV_OPEN_FAULT=info\|blob\|pipe` | fails one step of a usbdevfs open: the model lookup or the descriptor copy with `ENOMEM`, the readiness pipe with `ENFILE` | `test-usbdev-faults` |
 | `ELFUSE_USBDEV_PUBLISH_DELAY_US=N` | widens the window between `fd_alloc` publishing a usbdevfs fd and the side table binding it, where a close finds no entry | `test-usbdev-faults` |
 | `ELFUSE_USBDEV_RETIRE_DELAY_US=N` | widens the window between the side table binding a usbdevfs fd and the open's recheck, where a close can reap the entry and a sibling open can take its slot | `test-usbdev-faults` |
@@ -516,6 +688,10 @@ The lanes these drive:
 | `test-dir-union-alias` | every route to a second fd on one description shares one position and one union state |
 | `test-dir-fd-budget-union` | a union directory fd costs one host descriptor, like a plain one |
 | `test-fstatfs-fd-identity` | `fstatfs` answers for the descriptor it pinned, not for the fd number |
+| `test-fuse-open-lock` | a full FUSE file-slot table reports ENFILE before anything reaches the daemon, every failed open releases what it took, and an open and a lookup on one mount do not deadlock |
+| `test-sigchld-late-drain` | a SIGCHLD that the parent discards at the child's exit stays discarded when the parent installs a handler before it drains the record: with nothing before the exit, after an `SA_RESETHAND` run, the exit of a thread that blocked SIGCHLD, the reap of a `CLONE_VM` child that blocked it, and for an adopted child that had already exited; a SIGCHLD kept pending under a handler with SIGCHLD blocked stays dropped when `SIG_IGN` or `SIG_DFL` replaces the handler while the child's record is still undrained, and a SIGCHLD kept pending under `SIG_DFL` with SIGCHLD blocked, which the parent's unblock discards, does not reach a handler installed after a further `SIG_DFL` while the record is still undrained; a SIGCHLD that another process sent with `kill` stays dropped after `SIG_DFL`, and one sent with `kill` under `SIG_DFL` with SIGCHLD unblocked does not reach a handler installed after it (the sender decides it from the flag file, by the rule for a `kill`); a SIGCHLD sent with `kill` to a fork child that has not yet changed its SIGCHLD action or mask, which has no flag file to decide from, stays dropped after the child installs `SIG_IGN` (`rt_sigaction` drains the record first); a kept SIGCHLD is pending when `waitpid` or `waitid` returns the child (the wait drains the record); and under `SIG_IGN` a `waitpid` with `WNOHANG` does not wait for another live child while an exited child's host process is still in its reparent handshake, whether the wait's own drain reads that child's record or a drain that another child's SIGUSR2 started |
+| `test-sigchld-exit-race` | a SIGCHLD stays dropped when the parent changes the action after the child has read the parent's flag file but before it has appended its record: `SIG_IGN` or `SIG_DFL` over a handler with SIGCHLD blocked, or an unblock and `SIG_DFL` over `SIG_DFL` with SIGCHLD blocked (the record carries the count of drops the child read, and the drain discards it because the `SIG_IGN` or `SIG_DFL` has raised the count since) |
+| `test-sigchld-exit-fallback` | a child that exits while its parent ignores SIGCHLD with SIGCHLD blocked, and that sends its record without the lifecycle registry, still has its SIGCHLD discarded: the child decides it from the parent's flag file by the rule for an exit |
 | `test-usbdev-faults` | an interface number wider than the table that indexes it, each open-time failure reported as itself, a close inside the fd publish window leaking nothing, and a reap that answers for the description it snapshotted rather than the fd number |
 | `test-usbdev-ioctl-departed` | every usbdevfs ioctl this layer names, on a device that has gone: the return, the `errno`, the stamp on the fd that asked and the stamp on a peer fd, against the Linux answer recorded for that request |
 

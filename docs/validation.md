@@ -1,4 +1,23 @@
-# Extraction validation — 2026-12-01
+# Validation
+
+## Upstream merge, 2026-12-02
+
+The merged runtime was built and run on Apple Silicon. The comparison spans 74 upstream commits and 164 changed files, from October 26 to November 28. It includes CPU and memory resource limits, SIGCHLD delivery, timed signal waits, futex wake counts, SysV shared memory, truncated shared mappings, and paired benchmark tooling. [Upstream comparison](https://github.com/sysprog21/elfuse/compare/33471885ceefd0e59ed81289aee28d8506f503d0...d3c07851c5b290a80aa9c94b3028e5f421d6fc4d)
+
+| Check | Observed result |
+| --- | --- |
+| Host build and tests | Default and optional TSO/exec-slab builds succeeded. All 14 selected host test targets passed, including ELF headers, guest environment, fork IPC and vCPU hooks. |
+| Upstream AArch64 guest tests | Memory limits, SysV shared memory, futex wake counts and timed signal waits passed. SIGCHLD passed in all four modes (normal, late drain, exit race and fallback). |
+| Rosetta memory and process handling | A static x86-64 guest ran. A fixed-address test image with 320 MiB of BSS completed fork, child memory writes, executable mapping, exec and parent wait with required TSO and sparse zeroing. The existing high-address mremap, msync and madvise fixtures passed all eight checks. |
+| Gaussian | The locally supplied Gaussian 16 ran an HF/STO-3G single point for water using the optional exec-slab build and JIT. It terminated normally with five alpha and five beta electrons and an RHF energy of −74.9632993680 hartree, matching the saved reference to the printed precision. |
+| Qt/Cocoa | The Qt4 demo passed its Unicode clipboard and GL pixel-readback checks. The combined graphics guest passed all 15 groups. |
+| Benchmark tools and source checks | The benchmark self-tests passed, as did the syscall coverage, interrupted syscall, lock ordering, atomics and shim return-path audits. |
+
+The fork IPC header now carries the relocated executable and writable arena bases and the end of the premapped heap. A distinct protocol identifier rejects helpers from builds using the old layout.
+
+One exploratory x86-64 ELF with a zero-file-size writable segment starting partway into a page exited with status 139 on both the pre-merge and merged runtimes. The fork/exec test above uses a conventional initialized data segment followed by BSS. Verification covered the listed checks. The full upstream matrix and performance benchmarks were not run.
+
+## Extraction, 2026-12-01
 
 Validated on an Apple Silicon Mac using only the new repository's source tree and build entry point:
 

@@ -86,19 +86,43 @@
  *                                     the slot under mmap_lock deadlocks
  *                                     against the leader, which needs that lock
  *                                     to run the request that frees the slot
+ *   sig_drain_lock (syscall/proc.c):  serializes signal transport drains;
+ *                                     taken with no lock held; holds the
+ *                                     transport flock and sig_lock beneath it
+ *                                     while it reads and queues records, then,
+ *                                     after releasing the transport flock, the
+ *                                     lifecycle registry lock, autoreap_lock
+ *                                     and pid_lock for the work they ask for
+ *   autoreap_lock (syscall/proc.c):   serializes the whole no-zombie reap
+ *                                     sequence against rt_sigaction; holds
+ *                                     the lifecycle registry lock, pid_lock
+ *                                     and, through proc_pidfd_notify_exit,
+ *                                     pidfd_lock
+ *   lifecycle registry lock (syscall/proc.c): a flock; holds pid_lock
+ *                                     beneath it through
+ *                                     lifecycle_import_children.
+ *                                     proc_process_exit holds it while it
+ *                                     appends to the parent's and the
+ *                                     adopter's transport, so a transport
+ *                                     flock, and the sig_lock that a drain
+ *                                     takes under that flock, nest beneath
+ *                                     it; no path takes it while holding a
+ *                                     transport flock or sig_lock
  *   sig_lock     (syscall/signal.c):  signal handlers/pending/blocked
  *   thread_lock  (runtime/thread.c):  thread table
  *   sfd_lock     (syscall/fd.c):      special fd (never held with thread_lock)
- *   autoreap_lock (syscall/proc.c):   serializes the whole no-zombie reap
- *                                     sequence against rt_sigaction; holds
- *                                     pid_lock and, through
- *                                     proc_pidfd_notify_exit, pidfd_lock
  *   elf_path_lock (syscall/proc-state.c): cached /proc/self/exe path; holds
  *                                     cwd_lock beneath it through
  *                                     proc_get_cwd, and sysroot_lock through
  *                                     the proc_cwd_refresh that runs with
  *                                     cwd_lock dropped
  *   pid_lock     (syscall/proc.c):    process table / wait state
+ *   sigchld_pub_lock (syscall/signal.c): publishes the sigchld flag file
+ *                                     word; taken under sig_lock, under
+ *                                     mmap_lock by sys_clone's
+ *                                     proc_registry_publish_self, or alone;
+ *                                     holds only log_mutex beneath it, through
+ *                                     the flag file's log_warn
  *   pidfd_lock   (syscall/proc-pidfd.c): pidfd registry
  *   futex bucket (runtime/futex.c):   per-bucket, index-ordered if >1. Also
  *                                     taken alone by futex_kick, beneath
@@ -150,9 +174,8 @@
  *   log_mutex (debug/log.c)          rosettad_path_lock (rosetta.c)
  *   nl_lock (netlink.c)              session_lock (proc-identity.c)
  *   overlay_lock (chown-overlay.c)   shm_dir_lock (procemu.c)
- *   proc_scratch_lock (procemu.c)    shm_lock (sysvipc.c)
- *   removed_overlay_lock (fs.c)      syscpu_dir_lock (procemu.c)
- *                                    sysinfo_lock (sys.c)
+ *   proc_scratch_lock (procemu.c)    syscpu_dir_lock (procemu.c)
+ *   removed_overlay_lock (fs.c)      sysinfo_lock (sys.c)
  *                                    sysroot_lock (proc-state.c)
  *                                    usb_lock (runtime/usb-sysfs.c)
  *                                    usbdev_loop_lock (usbdev.c)
@@ -964,12 +987,45 @@ int mac_to_linux_status_flags(int mac_flags);
 /* Translate Linux status flags (F_SETFL arg) to macOS equivalents. */
 int linux_to_mac_status_flags(int linux_flags);
 
-/* Anonymous mmap for other modules. */
-
-/* Allocate anonymous guest memory. Wraps the static sys_mmap with
- * MAP_PRIVATE|MAP_ANONYMOUS. Caller must hold mmap_lock.
+/* Guest memory for a SysV shm attach of the segment with @key: shared
+ * anonymous, as a Linux attach is VM_SHARED. Its region carries a new serial,
+ * which is stored in *@attach. Caller must hold mmap_lock.
  */
-int64_t sys_mmap_anon(guest_t *g, uint64_t addr, uint64_t length, int prot);
+int64_t sys_mmap_shm(guest_t *g,
+                     uint64_t length,
+                     int prot,
+                     int32_t key,
+                     uint64_t *attach);
+
+/* The first part starting in [@gva, @end) whose region carries the shm attach
+ * serial @attach at the offset into the attach that an attach at @base would
+ * put there, as [*@lo, *@hi) in guest addresses. *@hi is the end of that region
+ * and can lie past @end. This is the part Linux shmdt at @base finds: a VMA of
+ * the segment whose page offset matches its distance from @base. When @host is
+ * not NULL, *@host is set to the host memory behind *@lo, which is readable
+ * whatever the guest page protection.
+ *
+ * Returns false when no part of the range carries it. Caller must hold
+ * mmap_lock.
+ */
+bool mem_attach_next(guest_t *g,
+                     uint64_t base,
+                     uint64_t gva,
+                     uint64_t end,
+                     uint64_t attach,
+                     uint64_t *lo,
+                     uint64_t *hi,
+                     void **host);
+
+/* Set @mapped[k] to whether any region carries the shm attach serial
+ * @attach[k], wherever the guest has moved it, for each of the @n serials. One
+ * walk over the regions answers all of them, and a region without a serial
+ * costs one test. Caller must hold mmap_lock.
+ */
+void mem_attach_mapped(const guest_t *g,
+                       const uint64_t *attach,
+                       bool *mapped,
+                       int n);
 
 /* Borrowed-or-pinned host fd reference.
  *

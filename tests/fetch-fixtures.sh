@@ -17,6 +17,7 @@
 #     aarch64-musl/
 #       staticbin/bin/             # busybox-static + applet symlinks
 #       dyn-bin/                   # relative symlinks into rootfs
+#       lmbench/                   # lmbench binaries built from pinned source
 #     x86_64-musl/                 # only when INCLUDE_X86_64=1
 #       rootfs/                    # x86_64 minirootfs + apk overlays
 #       staticbin/bin/             # x86_64 busybox-static + applets
@@ -115,6 +116,33 @@ PKGS=(
     "main:sqlite"
     "main:sqlite-libs"
     "main:tree"
+
+    # Tier-2 application benchmark tools for tests/bench-suite.sh plus their
+    # runtime dependency closure as resolved against the v3.21 APKINDEX (so:*
+    # dependencies mapped back to their providing packages).
+    "main:git"
+    "main:make"
+    "main:python3"
+    "main:zstd"
+    "main:zstd-libs"
+    "main:libcurl"
+    "main:ca-certificates-bundle"
+    "main:brotli-libs"
+    "main:c-ares"
+    "main:libidn2"
+    "main:libunistring"
+    "main:libpsl"
+    "main:nghttp2-libs"
+    "main:libssl3"
+    "main:libexpat"
+    "main:libbz2"
+    "main:libffi"
+    "main:gdbm"
+    "main:xz-libs"
+    "main:mpdecimal"
+    "main:libstdc++"
+    "main:libpanelw"
+    "community:ripgrep"
 )
 
 # "repo:name:version" tuples, populated by resolve_versions() from live APKINDEX
@@ -159,6 +187,18 @@ STATIC_APPLETS=(
     chmod chown ln rm mkdir rmdir mv pwd
     cmp diff find sed grep awk
 )
+
+# lmbench source pin for the Tier-1 microbenchmarks of tests/bench-suite.sh
+# Alpine ships no lmbench package, so unlike everything above these are compiled
+# from a pinned source snapshot rather than pulled as an apk. The intel/lmbench
+# fork is the community build-fix fork of lmbench3; the sources are compiled
+# UNMODIFIED (lmbench's COPYING-2 permits publishing results only from
+# unmodified benchmarks), and the only build glue is a pair of stub <rpc/*.h>
+# headers injected via -I (bench.h includes SunRPC headers unconditionally, musl
+# and modern glibc ship neither, and no compiled benchmark calls an RPC symbol).
+LMBENCH_COMMIT="a33716428dc2e717ce3e7dfce767302583eb8fdc"
+LMBENCH_SHA256="7769d4758dcbdfb54b443b2e44d65bd0b6c47d49efa87380d83fd12d5ad36f76"
+LMBENCH_URL="https://github.com/intel/lmbench/archive/${LMBENCH_COMMIT}.tar.gz"
 
 # Resolved by resolve_minirootfs() before staging.
 MINIROOTFS_TGZ=""
@@ -229,6 +269,31 @@ repo_url()
     esac
 }
 
+# Refresh one repo's APKINDEX into a flattened "name version" file, falling back
+# to the cached copy so warm re-runs work offline. APKINDEX records are
+# blank-line separated; P: is the package name, V: its version.
+refresh_index()
+{
+    local base="$1" idxtgz="$2" idxfile="$3"
+    if curl -fsSL --retry 3 -o "${idxtgz}.partial" "${base}/APKINDEX.tar.gz"; then
+        mv "${idxtgz}.partial" "$idxtgz"
+        tar xzOf "$idxtgz" APKINDEX 2> /dev/null | awk '
+            /^P:/ { name = substr($0, 3) }
+            /^V:/ { ver  = substr($0, 3) }
+            /^$/  { if (name != "") print name, ver; name = ""; ver = "" }
+            END   { if (name != "") print name, ver }
+        ' > "${idxfile}.partial"
+        mv "${idxfile}.partial" "$idxfile"
+    else
+        rm -f "${idxtgz}.partial"
+        [ -s "$idxfile" ] || {
+            echo "error: cannot fetch APKINDEX from $base (mirror unreachable, no cache)" >&2
+            exit 1
+        }
+        log "offline: reusing cached APKINDEX ($base)"
+    fi
+}
+
 # Resolve the current version of every package in PKGS by parsing each
 # referenced repo's APKINDEX, populating PKG_RESOLVED with "repo:name:version"
 # tuples. Alpine prunes superseded builds from the mirror, so reading the live
@@ -255,27 +320,7 @@ resolve_versions()
         idxfile="${CACHE}/APKINDEX-${repo}.versions"
         log "resolve versions ($repo)"
 
-        # Always try to refresh the index -- tracking the live mirror is the
-        # point -- but fall back to a cached copy so warm re-runs work offline.
-        # APKINDEX records are blank-line separated; P: is the package name, V:
-        # its version. Flatten to "name version" lines.
-        if curl -fsSL --retry 3 -o "${idxtgz}.partial" "${base}/APKINDEX.tar.gz"; then
-            mv "${idxtgz}.partial" "$idxtgz"
-            tar xzOf "$idxtgz" APKINDEX 2> /dev/null | awk '
-                /^P:/ { name = substr($0, 3) }
-                /^V:/ { ver  = substr($0, 3) }
-                /^$/  { if (name != "") print name, ver; name = ""; ver = "" }
-                END   { if (name != "") print name, ver }
-            ' > "${idxfile}.partial"
-            mv "${idxfile}.partial" "$idxfile"
-        else
-            rm -f "${idxtgz}.partial"
-            [ -s "$idxfile" ] || {
-                echo "error: cannot fetch APKINDEX for $repo (mirror unreachable, no cache)" >&2
-                exit 1
-            }
-            log "offline: reusing cached APKINDEX ($repo)"
-        fi
+        refresh_index "$base" "$idxtgz" "$idxfile"
     done
 
     # Resolve each package against its repo's flattened index.
@@ -342,6 +387,139 @@ extract_apk_to()
         --exclude='.pre-deinstall' \
         --exclude='.post-deinstall' \
         --exclude='.trigger' 2> /dev/null || true
+}
+
+sha256_of()
+{
+    if command -v sha256sum > /dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# Resolve an aarch64-Linux cross C compiler for the lmbench build. Preference
+# order: explicit LMBENCH_CC, the repo's CROSS_COMPILE convention (same
+# toolchain that builds the guest test binaries, see mk/toolchain.mk), then the
+# common Homebrew/installed names and the mk/toolchain.mk default path.
+lmbench_cc()
+{
+    if [ -n "${LMBENCH_CC:-}" ]; then
+        echo "$LMBENCH_CC"
+        return 0
+    fi
+    if [ -n "${CROSS_COMPILE:-}" ] \
+        && command -v "${CROSS_COMPILE}gcc" > /dev/null 2>&1; then
+        echo "${CROSS_COMPILE}gcc"
+        return 0
+    fi
+    local cand
+    for cand in aarch64-linux-musl-gcc aarch64-linux-gnu-gcc \
+        /opt/toolchain/aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc; do
+        if command -v "$cand" > /dev/null 2>&1; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Fetch the pinned lmbench source snapshot and cross-compile the three Tier-1
+# benchmarks (plus hello: lat_proc exec spawns the compiled-in path
+# /tmp/hello-s) into aarch64-musl/lmbench/. Static binaries, so the same
+# artifacts serve the elfuse, qemu (over the 9p share), native and orbstack
+# bench columns. Skipped with a warning when no cross compiler is available, or
+# when the download or the build fails: only bench-suite.sh uses these binaries,
+# and it reports Tier 1 as unavailable (or fails, under BENCH_STRICT=1). A
+# failure here must not stop the fixture fetch that test-matrix.sh depends on.
+lmbench_skip()
+{
+    printf '%s %s\n' "$(c_yellow '     skip:')" "lmbench: $*; bench-suite Tier 1 will be unavailable"
+    rm -rf "${FIXTURES}/aarch64-musl/lmbench"
+}
+
+stage_lmbench()
+{
+    local lmdir="${FIXTURES}/aarch64-musl/lmbench"
+    local stamp="${lmdir}/VERSION"
+    local tarball="${CACHE}/lmbench-${LMBENCH_COMMIT}.tar.gz"
+
+    local cc
+    if ! cc="$(lmbench_cc)"; then
+        printf '%s %s\n' "$(c_yellow '     skip:')" \
+            "lmbench: no aarch64-linux cross compiler (set CROSS_COMPILE or LMBENCH_CC); bench-suite Tier 1 will be unavailable"
+        return 0
+    fi
+
+    if [ "${FORCE:-0}" != "1" ] && [ -x "${lmdir}/lat_syscall" ] \
+        && [ -x "${lmdir}/lat_proc" ] && [ -x "${lmdir}/lat_fs" ] \
+        && [ -x "${lmdir}/hello-s" ] \
+        && grep -q "$LMBENCH_COMMIT" "$stamp" 2> /dev/null; then
+        ok "lmbench: cached (${LMBENCH_COMMIT:0:7})"
+        return 0
+    fi
+
+    if ! (fetch "$LMBENCH_URL" "$tarball"); then
+        rm -f "$tarball.partial"
+        lmbench_skip "download of ${LMBENCH_URL} failed"
+        return 0
+    fi
+    local got
+    got="$(sha256_of "$tarball")"
+    if [ "$got" != "$LMBENCH_SHA256" ]; then
+        rm -f "$tarball"
+        lmbench_skip "tarball sha256 mismatch (got $got, want $LMBENCH_SHA256)"
+        return 0
+    fi
+
+    log "build lmbench ($(basename "$cc"))"
+    local stage
+    stage="$(mktemp -d)"
+    if ! tar xzf "$tarball" -C "$stage" --strip-components=1; then
+        rm -rf "$stage"
+        lmbench_skip "cannot extract $tarball"
+        return 0
+    fi
+
+    # Stub SunRPC headers (see the pin comment above): bench.h references these
+    # types only in two extern prototypes no compiled benchmark uses.
+    mkdir -p "${stage}/rpc-stub/rpc"
+    printf 'typedef void SVCXPRT;\ntypedef void CLIENT;\n' \
+        > "${stage}/rpc-stub/rpc/rpc.h"
+    : > "${stage}/rpc-stub/rpc/types.h"
+
+    rm -rf "$lmdir"
+    mkdir -p "$lmdir"
+
+    # -DSTATIC: pure static linking is what makes one artifact set portable
+    # across all four bench environments, and it selects /tmp/hello-s as
+    # lat_proc's exec target. The support sources are the subset of lmbench.a
+    # that lat_syscall/lat_proc/lat_fs actually link against.
+    local t out src lib
+    local libs="lib_timing.c lib_stats.c lib_debug.c lib_sched.c getopt.c lib_unix.c"
+    for t in lat_syscall lat_proc lat_fs hello; do
+        out="$t"
+        [ "$t" = "hello" ] && out="hello-s"
+        src=("${stage}/src/${t}.c")
+        for lib in $libs; do
+            src+=("${stage}/src/${lib}")
+        done
+        "$cc" -static -O2 -DSTATIC -I "${stage}/rpc-stub" \
+            -o "${lmdir}/${out}" "${src[@]}" -lm || {
+            rm -rf "$stage"
+            lmbench_skip "build failed for $t (cc: $cc)"
+            return 0
+        }
+    done
+    rm -rf "$stage"
+    {
+        echo "source: ${LMBENCH_URL}"
+        echo "commit: ${LMBENCH_COMMIT}"
+        echo "sha256: ${LMBENCH_SHA256}"
+        echo "cc: $(basename "$cc")"
+        echo "sources: unmodified (stub rpc headers injected via -I only)"
+    } > "$stamp"
+    ok "lmbench: lat_syscall lat_proc lat_fs hello-s"
 }
 
 main()
@@ -550,6 +728,8 @@ EOF
     fi
     ok "static-bin: ${STATICBIN}/busybox + ${#STATIC_APPLETS[@]} applets"
 
+    stage_lmbench
+
     if [ "${INCLUDE_X86_64:-0}" = "1" ]; then
         fetch_x86_64_userspace
     fi
@@ -564,6 +744,9 @@ EOF
     printf 'initramfs:       %s\n' "$INITRAMFS"
     printf 'ssh key:         %s\n' "${KEYS_DIR}/ssh_key"
     printf 'static bin tree: %s\n' "$STATICBIN"
+    if [ -x "${FIXTURES}/aarch64-musl/lmbench/lat_syscall" ]; then
+        printf 'lmbench:         %s\n' "${FIXTURES}/aarch64-musl/lmbench"
+    fi
     if [ "${INCLUDE_X86_64:-0}" = "1" ]; then
         printf 'x86_64 rootfs:   %s\n' "${FIXTURES}/x86_64-musl/rootfs"
         printf 'x86_64 staticbin:%s\n' "${FIXTURES}/x86_64-musl/staticbin/bin"
@@ -583,18 +766,50 @@ fetch_x86_64_userspace()
     local x86_dynbin="${FIXTURES}/x86_64-musl/dyn-bin"
     mkdir -p "$x86_cache" "$x86_rootfs" "$x86_staticbin" "$x86_dynbin"
 
+    local entry repo name version x86_url x86_dest
     local x86_main="${CDN_BASE}/main/x86_64"
     local x86_releases="${CDN_BASE}/releases/x86_64"
     local x86_minirootfs="alpine-minirootfs-${ALPINE_PATCH}-x86_64.tar.gz"
 
-    log "x86_64: fetch packages"
-    local entry repo name version x86_url x86_dest
+    # Alpine publishes per-arch builds, so a package can be newer on aarch64
+    # than on x86_64 (and vice versa). Resolve versions against the x86_64 index
+    # rather than reusing the aarch64 PKG_RESOLVED, or the fetch 404s.
+    log "x86_64: resolve versions (main)"
+    local x86_idx="${x86_cache}/APKINDEX-main.versions"
+    refresh_index "$x86_main" "${x86_cache}/APKINDEX-main.tar.gz" "$x86_idx"
+    local X86_RESOLVED=() x86_ver
     for entry in "${PKG_RESOLVED[@]}"; do
         repo="${entry%%:*}"
         name="${entry#*:}"
         name="${name%:*}"
-        version="${entry##*:}"
         [ "$repo" = "main" ] || continue
+        x86_ver="$(awk -v n="$name" '$1 == n { print $2; exit }' "$x86_idx")"
+        if [ -z "$x86_ver" ]; then
+            echo "error: package main:${name} not present in x86_64 APKINDEX" >&2
+            exit 1
+        fi
+        X86_RESOLVED+=("main:${name}:${x86_ver}")
+    done
+
+    # The x86_64 tree keeps its own lock, built from its own versions: an
+    # x86_64-only package bump must rebuild the tree even when the aarch64
+    # manifest is unchanged.
+    local x86_lock="${FIXTURES}/x86_64-musl/versions.lock" x86_manifest
+    x86_manifest="$({
+        printf '%s\n' "${X86_RESOLVED[@]}" | LC_ALL=C sort
+        printf 'minirootfs=%s\n' "$x86_minirootfs"
+    })"
+    if [ ! -f "$x86_lock" ] || [ "$x86_manifest" != "$(cat "$x86_lock")" ]; then
+        REBUILD=1
+    fi
+    # Drop it before touching the tree so a failed rebuild leaves no lock.
+    rm -f "$x86_lock"
+
+    log "x86_64: fetch packages"
+    for entry in "${X86_RESOLVED[@]}"; do
+        name="${entry#*:}"
+        name="${name%:*}"
+        version="${entry##*:}"
         x86_url="${x86_main}/${name}-${version}.apk"
         x86_dest="${x86_cache}/${name}-${version}.apk"
         fetch "$x86_url" "$x86_dest"
@@ -606,13 +821,11 @@ fetch_x86_64_userspace()
         rm -rf "$x86_rootfs"
         mkdir -p "$x86_rootfs"
         tar xzf "${x86_cache}/${x86_minirootfs}" -C "$x86_rootfs" 2> /dev/null
-        local stage_entry stage_repo stage_name stage_version
-        for stage_entry in "${PKG_RESOLVED[@]}"; do
-            stage_repo="${stage_entry%%:*}"
+        local stage_entry stage_name stage_version
+        for stage_entry in "${X86_RESOLVED[@]}"; do
             stage_name="${stage_entry#*:}"
             stage_name="${stage_name%:*}"
             stage_version="${stage_entry##*:}"
-            [ "$stage_repo" = "main" ] || continue
             [ "$stage_name" = "linux-virt" ] && continue
             extract_apk_to "${x86_cache}/${stage_name}-${stage_version}.apk" "$x86_rootfs"
         done
@@ -623,7 +836,7 @@ fetch_x86_64_userspace()
     if [ ! -s "${x86_staticbin}/busybox" ] || [ "${FORCE:-0}" = "1" ] || [ "$REBUILD" = 1 ]; then
         log "x86_64: stage static-bin tree"
         local busybox_ver
-        busybox_ver="$(pkg_version "main:busybox-static")"
+        busybox_ver="$(awk '$1 == "busybox-static" { print $2; exit }' "$x86_idx")"
         rm -rf "$x86_staticbin"
         mkdir -p "$x86_staticbin"
         local stage
@@ -657,6 +870,8 @@ fetch_x86_64_userspace()
     fi
     ok "x86_64 dyn-bin: $(find "$x86_dynbin" -maxdepth 1 -type l 2> /dev/null \
         | wc -l | tr -d ' ') entries"
+
+    printf '%s\n' "$x86_manifest" > "$x86_lock"
 }
 
 main "$@"

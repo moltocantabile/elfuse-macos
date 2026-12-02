@@ -7,7 +7,7 @@
 # src/elfuse-limits.h.
 ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-nofile)
 
-.PHONY: test-hello test-all check check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-ascii check-usbdev-departed check-svc-tails check-skill-refs check-proof-targets test-gdbstub test-coreutils test-busybox test-shim-futex-stats test-vcpu-watchdog \
+.PHONY: test-hello test-all check check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-bench-report check-ascii check-usbdev-departed check-svc-tails check-skill-refs check-proof-targets test-gdbstub test-coreutils test-busybox test-shim-futex-stats test-vcpu-watchdog \
         test-static-bins \
         test-dynamic test-dynamic-coreutils test-glibc-dynamic \
         test-glibc-coreutils test-perf \
@@ -50,7 +50,8 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-usbdev-ioctl-departed \
         test-dir-fd-budget-union \
         test-dir-backing-drain-error test-dir-union-fd-reuse \
-        test-fstatfs-fd-identity \
+        test-fstatfs-fd-identity test-fuse-open-lock test-sigchld-late-drain \
+        test-sigchld-exit-race test-sigchld-exit-fallback \
         test-dir-union-alias test-dir-primary-read-error \
         test-getdents64-small-buf \
         test-sysroot-symlink-target \
@@ -110,6 +111,14 @@ check-atomics:
 	@echo "  ATOMICS src/ .claude/skills/"
 	@python3 scripts/check-atomics.py --self-test
 	@python3 scripts/check-atomics.py
+
+## Check the benchmark PR reporter, dashboard points and baseline promoter on
+## fixed inputs, and the paired round runner on stubs
+check-bench-report:
+	@python3 scripts/bench-report.py --self-test
+	@python3 scripts/bench-dashboard.py --self-test
+	@python3 scripts/bench-promote.py --self-test
+	@bash tests/test-bench-paired.sh
 
 ## Fail when a source file carries non-ASCII outside the diagram set
 check-ascii:
@@ -297,6 +306,10 @@ $(call run-lane,test-dir-fd-budget-union,a union directory fd costs one host des
 $(call run-lane,test-dir-backing-drain-error,a lost union listing is reported not truncated)
 $(call run-lane,test-dir-union-fd-reuse,a union walk answers for the directory it pinned)
 $(call run-lane,test-fstatfs-fd-identity,fstatfs answers for the descriptor it pinned)
+$(call run-lane,test-fuse-open-lock,a FUSE open returns its slot and keeps the lock order)
+$(call run-lane,test-sigchld-late-drain,SIGCHLD decided at exit or kill survives a late drain)
+$(call run-lane,test-sigchld-exit-race,SIG_IGN or SIG_DFL during an exit drops its SIGCHLD)
+$(call run-lane,test-sigchld-exit-fallback,an exit without the registry decides its SIGCHLD)
 $(call run-lane,test-dir-union-alias,a dup shares one listing position and one union)
 $(call run-lane,test-dir-primary-read-error,a failed synthetic read is reported not ended)
 $(call run-lane,test-getdents64-small-buf,a getdents64 buffer too small for one entry)
@@ -314,7 +327,7 @@ check-sanitizer: $(ELFUSE_BIN) $(TEST_DEPS) $(CHECK_HOST_UNIT_BINS)
 	$(CHECK_SHARED_LANES)
 
 ## Run the unit test suite plus busybox applet validation
-check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-ascii check-svc-tails check-skill-refs check-proof-targets check-usbdev-departed check-usb-fixture-bin test-config test-runner \
+check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-bench-report check-ascii check-svc-tails check-skill-refs check-proof-targets check-usbdev-departed check-usb-fixture-bin test-config test-runner \
 		$(CHECK_HOST_UNIT_BINS)
 	@bash tests/driver.sh -e $(ELFUSE_BIN) -d $(TEST_DIR) -v
 	$(CHECK_SHARED_LANES)
@@ -764,33 +777,36 @@ test-absock-cleanup: $(ELFUSE_BIN) $(BUILD_DIR)/test-absock-cleanup
 # Concurrent runners share the directory and a stale registry can carry a
 # reused pid, so select the registry that is new since the recipe started and
 # holds records for the family root and one of its children.
+# Neither elfuse runs under timeout(1), whose clock would also count the
+# recipe's own steps, and those are slow on CI runners. The two polls bound
+# only the guest's work, and the EXIT trap ends both processes.
+# The shell reaps an exited job before any wait, and its pid is then free for
+# reuse, so liveness checks test a saved pid against jobs -rp and the trap
+# kills only what jobs -rp lists.
 ## registry ignores a reused host pid, and is not named after one
 test-registry-stale-pid: $(ELFUSE_BIN) $(BUILD_DIR)/test-registry-stale-pid
-	@tmp=$$(mktemp -d); xpid=; fpid=; \
-	trap 'kill $$xpid $$fpid 2>/dev/null; rm -rf "$$tmp"' EXIT; \
+	@tmp=$$(mktemp -d); \
+	trap 'exec 2>/dev/null; kill $$(jobs -rp); wait; rm -rf "$$tmp"' EXIT; \
 	fail() { printf "FAIL: %s\n" "$$1"; exit 1; }; \
+	live() { for p in $$(jobs -rp); do [ "$$p" = "$$1" ] && return 0; done; return 1; }; \
 	regs() { (cd "$$dir" && ls) | grep '^elfuse-procs-' | sort; }; \
 	printf "  %-30s " "stale record on reused pid"; \
-	tmo=$$(command -v timeout 2>/dev/null \
-	    || command -v gtimeout 2>/dev/null || true); \
-	[ -n "$$tmo" ] || { printf "SKIP (timeout(1) missing)\n"; exit 0; }; \
 	secs=$${TEST_TIMEOUT:-10}; \
+	tries=$$((secs > 0 ? secs * 10 : 50)); \
 	dir=$$(getconf DARWIN_USER_TEMP_DIR); \
 	regs > "$$tmp/before" || true; \
 	mkfifo "$$tmp/go"; \
-	$$tmo "$$secs" $(ELFUSE_BIN) $(BUILD_DIR)/test-registry-stale-pid hold & \
-	xpid=$$!; \
-	$$tmo "$$secs" $(ELFUSE_BIN) $(BUILD_DIR)/test-registry-stale-pid \
+	$(ELFUSE_BIN) $(BUILD_DIR)/test-registry-stale-pid hold & \
+	holder=$$!; \
+	$(ELFUSE_BIN) $(BUILD_DIR)/test-registry-stale-pid \
 	    < "$$tmp/go" > "$$tmp/out" & \
-	fpid=$$!; \
+	root=$$!; \
 	exec 4> "$$tmp/go"; \
-	for i in $$(seq 1 $$((secs > 0 ? secs * 10 : 50))); do \
+	for i in $$(seq 1 $$tries); do \
 		grep -q READY "$$tmp/out" && break; \
 		sleep 0.1; \
 	done; \
 	grep -q READY "$$tmp/out" || fail "family never reported READY"; \
-	root=$$(pgrep -P "$$fpid" | head -1); \
-	[ -n "$$root" ] || fail "family root process not found"; \
 	kids=$$(pgrep -P "$$root" | paste -sd'|' -); \
 	[ -n "$$kids" ] || fail "family child process not found"; \
 	new=$$(regs | comm -13 "$$tmp/before" - | (cd "$$dir" \
@@ -800,16 +816,22 @@ test-registry-stale-pid: $(ELFUSE_BIN) $(BUILD_DIR)/test-registry-stale-pid
 	reg="$$dir$$new"; \
 	[ "$$new" != "elfuse-procs-$$root" ] \
 	    || fail "family id is the root pid $$root, which macOS recycles"; \
-	holder=$$(pgrep -P "$$xpid" | head -1); \
-	[ -n "$$holder" ] || fail "holder elfuse process not found"; \
+	live "$$holder" || fail "holder exited before the plant"; \
 	printf '%s 99 1 1\n' "$$holder" >> "$$reg" \
 	    || fail "cannot append to $$reg"; \
 	echo go >&4; \
 	exec 4>&-; \
-	wait $$fpid; \
+	i=0; \
+	while live "$$root"; do \
+		[ "$$secs" -gt 0 ] && [ $$i -ge $$tries ] \
+		    && fail "family still running $$secs s after go"; \
+		i=$$((i + 1)); \
+		sleep 0.1; \
+	done; \
+	wait $$root; \
 	rc=$$?; \
-	[ $$rc -eq 0 ] || fail "family exited rc=$$rc (124 means it hung)"; \
-	kill -0 "$$holder" 2>/dev/null || fail "holder exited before the lookup"; \
+	[ $$rc -eq 0 ] || fail "family exited rc=$$rc"; \
+	live "$$holder" || fail "holder exited before the lookup"; \
 	verdict=$$(sed -n 's/^STALE=//p' "$$tmp/out"); \
 	[ "$$verdict" = esrch ] || fail "kill(99, 0) $${verdict:-unreported}"; \
 	printf "OK\n"
@@ -1636,6 +1658,38 @@ test-perf: $(ELFUSE_BIN) $(PERF_DEPS)
 ## Alias for test-perf
 perf: test-perf
 
+# Performance benchmark suite (tests/bench-suite.sh): lmbench
+# microbenchmarks, application workloads over the Alpine fixture tools,
+# and real workloads in OCI images. It writes build/bench-results.json
+# for scripts/bench-compare.py. bench skips a tier whose prerequisites
+# are missing; bench-ci fails on them instead. BENCH_ENV picks the
+# column (elfuse-aarch64, qemu-aarch64, orbstack or native), and a
+# non-default column writes build/bench-results-$BENCH_ENV.json so one
+# job can capture several columns.
+.PHONY: bench bench-ci
+BENCH_SUITE_DEPS := $(ELFUSE_BIN)
+ifndef GUEST_TEST_BINARIES
+  BENCH_SUITE_DEPS += $(BUILD_DIR)/bench-timeit
+else
+  # No rule builds bench-timeit into a prebuilt tree, so the tree has to ship
+  # it; bench then skips Tiers 2 and 3 without it, and bench-ci stops here.
+  BENCH_CI_CHECK = @test -x '$(TEST_DIR)/bench-timeit' || { echo "bench-ci: $(TEST_DIR)/bench-timeit missing; a prebuilt GUEST_TEST_BINARIES tree has to ship bin/bench-timeit" >&2; exit 1; }
+endif
+
+bench_out = $(if $(filter-out elfuse-aarch64,$(BENCH_ENV)),$(BUILD_DIR)/bench-results-$(BENCH_ENV).json,$(BUILD_DIR)/bench-results.json)
+
+## Run the benchmark suite; writes build/bench-results.json (or
+## build/bench-results-$BENCH_ENV.json for a non-default BENCH_ENV)
+bench: $(BENCH_SUITE_DEPS)
+	@ELFUSE="$(ELFUSE_BIN)" BENCH_BIN_DIR="$(TEST_DIR)" \
+	    bash tests/bench-suite.sh -o '$(bench_out)'
+
+## Run the benchmark suite for CI (strict prerequisites)
+bench-ci: $(BENCH_SUITE_DEPS)
+	$(BENCH_CI_CHECK)
+	@ELFUSE="$(ELFUSE_BIN)" BENCH_BIN_DIR="$(TEST_DIR)" BENCH_STRICT=1 \
+	    bash tests/bench-suite.sh -o '$(bench_out)'
+
 # Test matrix (elfuse aarch64 + qemu aarch64 + elfuse x86_64/Rosetta)
 ## Run full test matrix (all modes: elfuse-aarch64, qemu-aarch64, elfuse-x86_64)
 test-matrix: $(ELFUSE_BIN) $(TEST_DEPS)
@@ -1757,6 +1811,9 @@ test-path-fold: $(ELFUSE_BIN) $(TEST_DIR)/test-path-fold
 test-usb-sysfs: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs
 	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs
 
+# The search runs need /dev/bus directories at modes 000, 010 and 100, the 010
+# one in the host user's group, and the trap makes them removable again. The
+# first search run is uid 4242, a guest other than the host user that owns them.
 ## The /sys ours/not-ours split and the fchdir/cwd containment need a populated
 ## /sys behind the synthetic USB view, so this lane stages a sysroot skeleton
 ## (a net address, a THP knob, a node list) and runs the guest against it with
@@ -1765,7 +1822,7 @@ test-usb-sysfs-sysroot: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs-sysroot
 	@set -e; \
 	tmpdir=$$(mktemp -d); \
 	sysroot="$$tmpdir/sysroot"; \
-	trap 'rm -rf "$$tmpdir"' EXIT; \
+	trap 'chmod -R u+rwX "$$tmpdir" 2>/dev/null; rm -rf "$$tmpdir"' EXIT; \
 	mkdir -p "$$sysroot/sys/class/net/eth0" \
 		"$$sysroot/sys/kernel/mm/transparent_hugepage" \
 		"$$sysroot/sys/devices/system/node" "$$sysroot/dev"; \
@@ -1774,14 +1831,25 @@ test-usb-sysfs-sysroot: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs-sysroot
 		> "$$sysroot/sys/kernel/mm/transparent_hugepage/enabled"; \
 	printf '0-3\n' > "$$sysroot/sys/devices/system/node/online"; \
 	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) --sysroot "$$sysroot" \
-		$(TEST_DIR)/test-usb-sysfs-sysroot
+		$(TEST_DIR)/test-usb-sysfs-sysroot; \
+	mkdir -p "$$sysroot/dev/bus/other" "$$sysroot/dev/bus/grp" \
+		"$$sysroot/dev/bus/own"; \
+	chgrp "$$(id -g)" "$$sysroot/dev/bus/grp"; \
+	chmod 000 "$$sysroot/dev/bus/other"; \
+	chmod 010 "$$sysroot/dev/bus/grp"; \
+	chmod 100 "$$sysroot/dev/bus/own"; \
+	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) --sysroot "$$sysroot" --user 4242:4242 \
+		$(TEST_DIR)/test-usb-sysfs-sysroot search; \
+	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) --sysroot "$$sysroot" --fakeroot \
+		$(TEST_DIR)/test-usb-sysfs-sysroot search root
 
 ## Every entry point that can name something under /sys or /dev/bus, against
 ## every class of name those trees can hold. The layer synthesizes one subtree
 ## on each side and the rest belongs to the sysroot, so the sysroot has to carry
-## the other side of each column: a /sys skeleton, a foreign /dev/bus, an /etc
-## file for the '..' chain that leaves the tree, and one name planted inside
-## /dev/bus/usb, which the layer owns and the backing must not reach into.
+## the other side of each column: a /sys skeleton, a foreign /dev/bus with a
+## file, a link to /etc and a link to itself, an /etc file for the '..' chain
+## that leaves the tree, and one name planted inside /dev/bus/usb, which the
+## layer owns and the backing must not reach into.
 ## Nothing is planted under the sysroot's /sys/bus: a Linux rootfs image carries
 ## an empty /sys, and its not having a `bus` is the shape the escape-syn column
 ## records. Expected values are the
@@ -1802,6 +1870,8 @@ test-usb-sysfs-matrix: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs-matrix
 	printf '0-3\n' > "$$sysroot/sys/devices/system/node/online"; \
 	: > "$$sysroot/sys/fs/cgroup/g"; \
 	: > "$$sysroot/dev/bus/other/f"; \
+	ln -s /etc "$$sysroot/dev/bus/lnk"; \
+	ln -s loop "$$sysroot/dev/bus/loop"; \
 	: > "$$sysroot/dev/bus/usb/099/001"; \
 	printf 'elfuse\n' > "$$sysroot/etc/hostname"; \
 	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) --sysroot "$$sysroot" \
@@ -1966,6 +2036,41 @@ test-fstatfs-fd-identity: $(ELFUSE_BIN) $(TEST_DIR)/test-fstatfs-fd-identity
 	ELFUSE_FD_IDENTITY_WINDOW_US=120000 ELFUSE_USB_FIXTURE=1 \
 		$(ELFUSE_BIN) --sysroot "$$sysroot" \
 		$(TEST_DIR)/test-fstatfs-fd-identity /etc/hostname /sys/kernel
+## A FUSE open reserves its file slot first and keeps the lock order
+# slots fails each early return of the open more times than the slot table has
+# entries, then fills the table: every open reports ENFILE, a missing name
+# included, no FUSE_OPEN reaches the daemon, and every successful FUSE_OPEN is
+# followed by FUSE_RELEASE. order holds an open inside the session lock with
+# ELFUSE_FUSE_OPEN_LOCK_DELAY_US while a stat starts, which deadlocked every
+# time under the old lock order; the test reports a deadlock itself after ten
+# seconds, and fails if the stat never waited on the open.
+test-fuse-open-lock: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock
+	$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock slots
+	ELFUSE_FUSE_OPEN_LOCK_DELAY_US=200000 \
+		$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock order
+## A SIGCHLD decided at the child's exit or at a kill survives a late drain
+# ELFUSE_SIGNAL_DRAIN_DELAY_US keeps the record undrained until the test, 100
+# ms after the exit or the kill, installs its handler, or SIG_IGN or SIG_DFL,
+# or until its wait returns. Without the delay, a build that lacks the part a
+# case covers passes that case, except a build that never drops a pending
+# SIGCHLD.
+test-sigchld-late-drain: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
+	ELFUSE_SIGNAL_DRAIN_DELAY_US=250000 \
+		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait late
+## SIG_IGN or SIG_DFL during a child's exit drops the SIGCHLD of that exit
+# ELFUSE_SIGCHLD_DECIDE_DELAY_US holds the exiting child between reading the
+# parent's flag file and appending its record, so the test's action change,
+# 100 ms after the child's last write, lands in between. Without the delay, a
+# build whose drain ignores the drop count in the record passes.
+test-sigchld-exit-race: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
+	ELFUSE_SIGCHLD_DECIDE_DELAY_US=300000 \
+		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait exiting
+## An exit that cannot take the lifecycle registry decides its SIGCHLD too
+# ELFUSE_EXIT_SKIP_REGISTRY sends each exit's record without the registry, as
+# when it cannot be opened.
+test-sigchld-exit-fallback: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
+	ELFUSE_EXIT_SKIP_REGISTRY=1 \
+		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait fallback
 ## A union directory fd must cost one host descriptor, like a plain one
 # The measurement only means something with the host limit at exactly what
 # elfuse asks for -- the same squeeze tests/manifest.txt puts on

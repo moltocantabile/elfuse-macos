@@ -263,6 +263,12 @@ $(BUILD_DIR)/test-gva-contracts: $(BUILD_DIR)/test-gva-contracts.o \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+## Build the benchmark calibration loop (native macOS binary)
+# Standalone: it times the host CPU, so it links nothing from the project.
+$(BUILD_DIR)/bench-calib: $(BUILD_DIR)/bench-calib.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^
+
 ## Build the volume naming probe (native macOS binary)
 # Standalone: it measures the filesystem, so it links nothing from the project.
 $(BUILD_DIR)/probe-volume-naming: $(BUILD_DIR)/probe-volume-naming.o \
@@ -417,6 +423,12 @@ $(BUILD_DIR)/test-usbdev-ioctl-departed: tests/test-usbdev-ioctl-departed.c \
 # test-rlimit-fsize starts a second thread to show SIGXFSZ is sent to the thread
 # that wrote.
 $(BUILD_DIR)/test-rlimit-fsize: tests/test-rlimit-fsize.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
+# test-rlimit-cpu spins a worker thread under a sleeping leader to show the hard
+# limit ends the whole process.
+$(BUILD_DIR)/test-rlimit-cpu: tests/test-rlimit-cpu.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
@@ -585,6 +597,12 @@ $(BUILD_DIR)/test-exec-handoff: tests/test-exec-handoff.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
+# test-sigchld-after-wait's late cases include a thread that blocks SIGCHLD,
+# and one default case arms a POSIX timer.
+$(BUILD_DIR)/test-sigchld-after-wait: tests/test-sigchld-after-wait.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lrt -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lrt -lpthread
+
 # test-cntvct-thread verifies cloned vCPUs inherit EL0 timer access.
 $(BUILD_DIR)/test-cntvct-thread: tests/test-cntvct-thread.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
@@ -702,6 +720,11 @@ $(BUILD_DIR)/test-sysv-msg-wait: tests/test-sysv-msg-wait.c | $(BUILD_DIR)
 
 # test-fuse-exec-abs runs a guest daemon thread serving its own exec image
 $(BUILD_DIR)/test-fuse-exec-abs: tests/test-fuse-exec-abs.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
+# test-fuse-open-lock runs a guest daemon thread against a concurrent open/stat
+$(BUILD_DIR)/test-fuse-open-lock: tests/test-fuse-open-lock.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 

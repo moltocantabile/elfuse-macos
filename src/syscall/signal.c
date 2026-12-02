@@ -289,6 +289,14 @@ static guest_posix_timer_t *posix_timer_find_locked(int id)
     return NULL;
 }
 
+/* Threads parked in rt_sigtimedwait. The signals they wait for are normally
+ * blocked everywhere, so signal_should_interrupt() rejects them and the queue
+ * paths do not ring the wakeup pipe for them; a queue site rings it itself when
+ * anyone is parked. attention_raise() always rings, which covers a timer armed
+ * from another thread.
+ */
+static _Atomic int sigwait_parked;
+
 static void posix_timer_dequeued_locked(signal_rt_info_t *info)
 {
     if (info->si_code != LINUX_SI_TIMER)
@@ -301,6 +309,13 @@ static void posix_timer_dequeued_locked(signal_rt_info_t *info)
     timer->last_overrun = timer->overruns;
     timer->overruns = 0;
     timer->notification = POSIX_TIMER_NONE;
+
+    /* A parked waiter skipped this timer while it was queued, so it holds no
+     * bound for the timer's next expiry; ring it to recompute. wake_lock is a
+     * leaf, so ringing under sig_lock is safe.
+     */
+    if (atomic_load_explicit(&sigwait_parked, memory_order_seq_cst) > 0)
+        wakeup_pipe_signal();
 }
 
 /* Default disposition table. Index 0 unused (signals are 1-based). */
@@ -525,6 +540,35 @@ static void posix_timer_discard_pending_locked(signal_pending_t *p, int id)
     }
 }
 
+/* Discard as a dequeue does, so a POSIX timer whose signal it was fires again.
+ */
+static void sigchld_discard_locked(signal_pending_t *p)
+{
+    if (!(pending_load(&p->pending) & sig_bit(LINUX_SIGCHLD)))
+        return;
+    signal_rt_info_t info = signal_standard_peek_locked(p, LINUX_SIGCHLD);
+    posix_timer_dequeued_locked(&info);
+    p->std_info_valid[LINUX_SIGCHLD - 1] = false;
+    pending_clear(&p->pending, sig_bit(LINUX_SIGCHLD));
+}
+
+static void sigchld_discard_thread_cb(thread_entry_t *t, void *ctx)
+{
+    (void) ctx;
+    sigchld_discard_locked(&t->tpending);
+}
+
+/* flush_sigqueue_mask for SIGCHLD: drop it from the shared set and from every
+ * thread's. Caller holds sig_lock.
+ */
+static void sigchld_flush_pending_locked(void)
+{
+    sigchld_discard_locked(&sig_state.shared);
+    shared_claim_release_locked(LINUX_SIGCHLD);
+    thread_for_each(sigchld_discard_thread_cb, NULL);
+    refresh_pending_hint_locked();
+}
+
 /* The shared set as the current thread may take it. */
 static uint64_t shared_visible_locked(void)
 {
@@ -668,6 +712,8 @@ static inline bool signal_should_interrupt(int signum)
            thread_signal_deliverable(sig_bit(signum));
 }
 
+static void sigchld_disp_refresh_locked(void);
+
 void signal_reset_for_exec(void)
 {
     thread_entry_t *t = current_thread;
@@ -691,6 +737,9 @@ void signal_reset_for_exec(void)
             sig_state.actions[i].sa_mask = 0;
         }
     }
+    sigchld_disp_refresh_locked();
+    signal_sigchld_republish();
+
     /* Clear saved sigsuspend state (both global and per-thread) */
     sig_state.saved_blocked_valid = false;
 
@@ -717,20 +766,159 @@ void signal_reset_for_exec(void)
     pending_fault.valid = false;
 }
 
-void signal_queue(int signum)
+/* Every queue site calls this once the signal is in a pending set and sig_lock
+ * is dropped.
+ */
+static void signal_notify_waiters(int signum)
+{
+    signalfd_notify(signum);
+    if (atomic_load_explicit(&sigwait_parked, memory_order_seq_cst) > 0)
+        wakeup_pipe_signal();
+}
+
+enum { SIGCHLD_DISP_HANDLER, SIGCHLD_DISP_DFL, SIGCHLD_DISP_IGN };
+
+/* SIGCHLD's disposition class, written under sig_lock. Relaxed: the writer then
+ * republishes under sigchld_pub_lock, which orders this store before the load
+ * of whichever publisher runs last. signal_set_state does not; it runs in a
+ * fork child before a second thread exists, so the child's own first republish
+ * loads it.
+ */
+static _Atomic int sigchld_disp = SIGCHLD_DISP_DFL;
+
+static void sigchld_disp_refresh_locked(void)
+{
+    uint64_t handler = sig_state.actions[LINUX_SIGCHLD - 1].sa_handler;
+    int disp = handler == LINUX_SIG_IGN   ? SIGCHLD_DISP_IGN
+               : handler == LINUX_SIG_DFL ? SIGCHLD_DISP_DFL
+                                          : SIGCHLD_DISP_HANDLER;
+    atomic_store_explicit(&sigchld_disp, disp, memory_order_relaxed);
+}
+
+/* Serializes recompute-and-publish, so the last publisher has seen every action
+ * and mask store before it. See the lock order in syscall/internal.h.
+ */
+static pthread_mutex_t sigchld_pub_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t sigchld_published = UINT64_MAX; /* under sigchld_pub_lock */
+
+/* How many times rt_sigaction has dropped pending SIGCHLD. Written under both
+ * sig_lock and sigchld_pub_lock, so either one is enough to read it.
+ */
+static uint64_t sigchld_drops;
+
+/* sig_ignored (kernel/signal.c) never discards a blocked signal, so a SIGCHLD
+ * sent with kill is discarded under SIG_IGN or SIG_DFL only when no thread
+ * blocks it.
+ */
+static bool sigchld_kill_discards(int disp, bool blocked)
+{
+    return disp != SIGCHLD_DISP_HANDLER && !blocked;
+}
+
+/* Caller holds sigchld_pub_lock. */
+static void sigchld_publish_locked(void)
+{
+    /* Bit 0 is for an exit: do_notify_parent drops SIGCHLD under SIG_IGN
+     * whatever the mask; under SIG_DFL, prepare_signal keeps it when the target
+     * thread blocks it. That target is the thread that forked or, once it
+     * exits, the thread that find_new_reaper (kernel/exit.c) makes the child's
+     * parent; this reads every thread's mask, so it keeps a SIGCHLD that only
+     * another thread blocks, which Linux discards. Bit 1 is for a kill.
+     */
+    int disp = atomic_load_explicit(&sigchld_disp, memory_order_relaxed);
+    bool blocked = thread_signal_blocked_any(sig_bit(LINUX_SIGCHLD));
+    bool exit_discarded =
+        disp == SIGCHLD_DISP_IGN || (disp == SIGCHLD_DISP_DFL && !blocked);
+    bool kill_discarded = sigchld_kill_discards(disp, blocked);
+    uint64_t word =
+        sigchld_drops << 2 | (uint64_t) kill_discarded << 1 | exit_discarded;
+    if (sigchld_published != word && proc_publish_sigchld_state(word))
+        sigchld_published = word;
+}
+
+void signal_sigchld_republish(void)
+{
+    pthread_mutex_lock(&sigchld_pub_lock);
+    sigchld_publish_locked();
+    pthread_mutex_unlock(&sigchld_pub_lock);
+}
+
+/* do_sigaction's flush_sigqueue_mask for SIGCHLD, after the new action is
+ * stored: count the drop in the same word as the new flags, so a record that an
+ * exiting child or a kill sender decided before it is dropped at the drain,
+ * then drop what is already pending. Caller holds sig_lock.
+ */
+static void sigchld_drop_and_republish_locked(void)
+{
+    pthread_mutex_lock(&sigchld_pub_lock);
+    sigchld_drops++;
+    sigchld_publish_locked();
+    pthread_mutex_unlock(&sigchld_pub_lock);
+    sigchld_flush_pending_locked();
+}
+
+/* This thread's mask enters the published value only through its SIGCHLD bit,
+ * so a mask store that leaves the bit alone cannot flip it.
+ */
+static void sigchld_mask_changed(uint64_t old_mask, uint64_t new_mask)
+{
+    if ((old_mask ^ new_mask) & sig_bit(LINUX_SIGCHLD))
+        signal_sigchld_republish();
+}
+
+static void signal_queued_wake(int signum);
+
+static void queue_process_signal(int signum,
+                                 const signal_rt_info_t *info,
+                                 bool by_kill)
 {
     if (signum < 1 || signum > LINUX_NSIG)
         return;
     pthread_mutex_lock(&sig_lock);
-    signal_enqueue_locked(&sig_state.shared, signum, NULL);
+    if (by_kill && signum == LINUX_SIGCHLD &&
+        sigchld_kill_discards(
+            atomic_load_explicit(&sigchld_disp, memory_order_relaxed),
+            thread_signal_blocked_any(sig_bit(LINUX_SIGCHLD)))) {
+        pthread_mutex_unlock(&sig_lock);
+        return;
+    }
+    signal_enqueue_locked(&sig_state.shared, signum, info);
     /* Publish hint before releasing lock so vCPU hot path sees it. */
     refresh_pending_hint_locked();
     pthread_mutex_unlock(&sig_lock);
+    signal_queued_wake(signum);
+}
 
+void signal_queue(int signum)
+{
+    queue_process_signal(signum, NULL, false);
+}
+
+void signal_queue_kill(int signum)
+{
+    queue_process_signal(signum, NULL, true);
+}
+
+void signal_queue_sigchld_kept(uint64_t drops)
+{
+    pthread_mutex_lock(&sig_lock);
+    bool current = drops == sigchld_drops;
+    if (current) {
+        signal_enqueue_locked(&sig_state.shared, LINUX_SIGCHLD, NULL);
+        refresh_pending_hint_locked();
+    }
+    pthread_mutex_unlock(&sig_lock);
+    if (current)
+        signal_queued_wake(LINUX_SIGCHLD);
+}
+
+/* Wake what waits for @signum, which the caller has just queued. */
+static void signal_queued_wake(int signum)
+{
     /* Notify any signalfd instances whose mask includes this signal. This makes
      * the signalfd pipe readable so poll/epoll sees it.
      */
-    signalfd_notify(signum);
+    signal_notify_waiters(signum);
 
     /* Only force vCPUs out of hv_vcpu_run(), and only force the shim's identity
      * fast path off, if the signal is actually deliverable to at least one
@@ -756,9 +944,6 @@ void signal_queue_info(int signum,
                        int32_t si_int,
                        uint64_t si_ptr)
 {
-    if (signum < 1 || signum > LINUX_NSIG)
-        return;
-    pthread_mutex_lock(&sig_lock);
     signal_rt_info_t info = {
         .signum = signum,
         .si_code = si_code,
@@ -767,16 +952,7 @@ void signal_queue_info(int signum,
         .si_int = si_int,
         .si_ptr = si_ptr,
     };
-    signal_enqueue_locked(&sig_state.shared, signum, &info);
-    refresh_pending_hint_locked();
-    pthread_mutex_unlock(&sig_lock);
-    signalfd_notify(signum);
-
-    /* Same shim-globals attention raise as signal_queue: force the fast path
-     * off only when the queued signal can reach signal_deliver.
-     */
-    if (signal_should_interrupt(signum))
-        attention_raise();
+    queue_process_signal(signum, &info, true);
 }
 
 /* Thread-directed queueing (tgkill/tkill/pthread_kill). The signal lands in the
@@ -821,7 +997,7 @@ static bool signal_queue_thread_common(int64_t tid,
      * signalfd" pattern -- which matters far more than sparing a sibling a
      * spurious wake.
      */
-    signalfd_notify(signum);
+    signal_notify_waiters(signum);
 
     /* Interrupt only if the signal can actually reach the target: uncatchable
      * signals always, otherwise the target must not block it. A concurrent
@@ -1063,6 +1239,7 @@ void signal_set_state(const signal_state_snapshot_t *state)
         return;
     pthread_mutex_lock(&sig_lock);
     memcpy(sig_state.actions, state->actions, sizeof(sig_state.actions));
+    sigchld_disp_refresh_locked();
     atomic_store_explicit(&sig_state.shared.pending, state->shared.pending,
                           memory_order_relaxed);
     memcpy(sig_state.shared.std_info_valid, state->shared.std_info_valid,
@@ -1274,8 +1451,11 @@ void signal_set_blocked(uint64_t mask)
 {
     uint64_t unmaskable = sig_bit(LINUX_SIGKILL) | sig_bit(LINUX_SIGSTOP);
     pthread_mutex_lock(&sig_lock);
+    uint64_t old_mask =
+        atomic_load_explicit(thread_blocked_ptr(), memory_order_relaxed);
     atomic_store_explicit(thread_blocked_ptr(), mask & ~unmaskable,
                           memory_order_release);
+    sigchld_mask_changed(old_mask, mask & ~unmaskable);
     pthread_mutex_unlock(&sig_lock);
 }
 
@@ -1283,8 +1463,11 @@ void signal_restore_blocked(uint64_t saved)
 {
     uint64_t unmaskable = sig_bit(LINUX_SIGKILL) | sig_bit(LINUX_SIGSTOP);
     pthread_mutex_lock(&sig_lock);
+    uint64_t old_mask =
+        atomic_load_explicit(thread_blocked_ptr(), memory_order_relaxed);
     atomic_store_explicit(thread_blocked_ptr(), saved & ~unmaskable,
                           memory_order_release);
+    sigchld_mask_changed(old_mask, saved & ~unmaskable);
     pthread_mutex_unlock(&sig_lock);
 }
 
@@ -1309,8 +1492,11 @@ void signal_restore_saved_blocked(void)
 
     pthread_mutex_lock(&sig_lock);
     if (*valid) {
+        uint64_t old_mask =
+            atomic_load_explicit(thread_blocked_ptr(), memory_order_relaxed);
         atomic_store_explicit(thread_blocked_ptr(), *thread_saved_blocked_ptr(),
                               memory_order_release);
+        sigchld_mask_changed(old_mask, *thread_saved_blocked_ptr());
         *valid = false;
     }
     pthread_mutex_unlock(&sig_lock);
@@ -1639,7 +1825,7 @@ static void posix_timer_check(void)
     refresh_pending_hint_locked();
     pthread_mutex_unlock(&sig_lock);
     for (uint64_t pending = notify; pending; pending &= pending - 1)
-        signalfd_notify(bit_ctz64(pending) + 1);
+        signal_notify_waiters(bit_ctz64(pending) + 1);
     if (notify)
         attention_raise();
 }
@@ -1922,6 +2108,23 @@ int64_t signal_rt_sigaction(guest_t *g,
 
     int idx = signum - 1;
 
+    /* Read the new action before writing the old one, as Linux does, so the two
+     * may share a buffer.
+     */
+    linux_sigaction_t act;
+    if (act_gva && guest_read_small(g, act_gva, &act, sizeof(act)) < 0)
+        return -LINUX_EFAULT;
+
+    /* do_sigaction discards a pending SIGCHLD that the new action ignores.
+     * Drain first, so a record whose sender could not read the flag file is
+     * pending when that runs.
+     */
+    bool flush_sigchld =
+        act_gva && signum == LINUX_SIGCHLD &&
+        (act.sa_handler == LINUX_SIG_IGN || act.sa_handler == LINUX_SIG_DFL);
+    if (flush_sigchld)
+        proc_drain_signal_transport(false);
+
     bool reap_exited_sigchld = false;
     pthread_mutex_lock(&sig_lock);
 
@@ -1936,12 +2139,6 @@ int64_t signal_rt_sigaction(guest_t *g,
 
     /* Install new action if provided */
     if (act_gva) {
-        linux_sigaction_t act;
-        if (guest_read_small(g, act_gva, &act, sizeof(act)) < 0) {
-            pthread_mutex_unlock(&sig_lock);
-            return -LINUX_EFAULT;
-        }
-
         log_debug(
             "rt_sigaction(%d): handler=0x%llx flags=0x%llx "
             "restorer=0x%llx mask=0x%llx%s%s%s%s",
@@ -1964,6 +2161,13 @@ int64_t signal_rt_sigaction(guest_t *g,
             signum == LINUX_SIGCHLD &&
             sigaction_autoreaps_sigchld(&sig_state.actions[idx]);
         sig_state.actions[idx] = act;
+        if (signum == LINUX_SIGCHLD) {
+            sigchld_disp_refresh_locked();
+            if (flush_sigchld)
+                sigchld_drop_and_republish_locked();
+            else
+                signal_sigchld_republish();
+        }
     }
 
     pthread_mutex_unlock(&sig_lock);
@@ -2034,6 +2238,7 @@ int64_t signal_rt_sigprocmask(guest_t *g,
          * is a C data race (UB).
          */
         atomic_store_explicit(blocked, new_mask, memory_order_release);
+        sigchld_mask_changed(old_blocked, new_mask);
 
         /* If this mask change makes a queued signal deliverable on the current
          * thread, refresh the global hint. The caller is already returning
@@ -2156,6 +2361,7 @@ int64_t signal_rt_sigsuspend(guest_t *g, uint64_t mask_gva, uint64_t sigsetsize)
         uint64_t unmaskable = sig_bit(LINUX_SIGKILL) | sig_bit(LINUX_SIGSTOP);
         atomic_store_explicit(blocked, mask & ~unmaskable,
                               memory_order_release);
+        sigchld_mask_changed(saved_blocked, mask & ~unmaskable);
         pthread_mutex_unlock(&sig_lock);
 
         /* Suspend until a signal that will actually reach the guest becomes
@@ -2216,8 +2422,11 @@ int64_t signal_rt_sigsuspend(guest_t *g, uint64_t mask_gva, uint64_t sigsetsize)
              * signal_pending() and thread_signal_deliverable() read this field
              * lock-free, so store it the same way rt_sigprocmask does.
              */
+            uint64_t old_mask = atomic_load_explicit(thread_blocked_ptr(),
+                                                     memory_order_relaxed);
             atomic_store_explicit(thread_blocked_ptr(), saved_blocked,
                                   memory_order_release);
+            sigchld_mask_changed(old_mask, saved_blocked);
         }
         pthread_mutex_unlock(&sig_lock);
     }
@@ -2310,6 +2519,9 @@ static int sigtimedwait_try_dequeue(uint64_t mask, signal_rt_info_t *info_out)
     return signum;
 }
 
+#define SIGWAIT_IDLE_NS 1000000000LL
+#define SIGWAIT_WAITING_NS 1000000LL
+
 int64_t signal_rt_sigtimedwait(guest_t *g,
                                uint64_t set_gva,
                                uint64_t info_gva,
@@ -2346,12 +2558,24 @@ int64_t signal_rt_sigtimedwait(guest_t *g,
         remaining_ns = linux_timespec_to_ns_sat(&lts);
     }
 
-    /* Poll/wait loop. */
-#define SIGWAIT_CHUNK_NS 1000000LL /* 1ms chunks */
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int64_t timeout_ns = remaining_ns;
+    int64_t ret;
+
+    /* Raised before the first test, so a queue site that misses the count has
+     * queued before that test.
+     */
+    atomic_fetch_add_explicit(&sigwait_parked, 1, memory_order_seq_cst);
 
     while (1) {
+        /* Read the wake counter before testing anything, so a signal queued
+         * between the test and the park moves it and the park returns at once.
+         */
+        uint64_t counter = wakeup_counter();
+
         signal_rt_info_t info;
-        posix_timer_check();
+        signal_check_timer_real();
         int signum = sigtimedwait_try_dequeue(mask, &info);
         if (signum > 0) {
             /* Populate guest siginfo_t if the caller wants it. */
@@ -2363,24 +2587,30 @@ int64_t signal_rt_sigtimedwait(guest_t *g,
                 si.si_pid = info.si_pid;
                 si.si_uid = (int32_t) info.si_uid;
                 si.si_value = info.si_ptr;
-                if (guest_write_small(g, info_gva, &si, sizeof(si)) < 0)
-                    return -LINUX_EFAULT;
+                if (guest_write_small(g, info_gva, &si, sizeof(si)) < 0) {
+                    ret = -LINUX_EFAULT;
+                    break;
+                }
             }
-            return signum;
+            ret = signum;
+            break;
         }
 
         /* For a zero timeout (poll-once), bail immediately. */
-        if (has_timeout && remaining_ns <= 0)
-            return -LINUX_EAGAIN;
+        if (has_timeout && remaining_ns <= 0) {
+            ret = -LINUX_EAGAIN;
+            break;
+        }
 
-        /* Exit if the process, or just this thread, is tearing down. The chunks
-         * already consumed above came out of the guest's timeout, so a restart
-         * of the original request would grant it the full span again.
+        /* Exit if the process, or just this thread, is tearing down. Time
+         * already spent came out of the guest's timeout, so a restart of the
+         * original request would grant it the full span again.
          */
         if (thread_stop_requested()) {
             if (has_timeout)
                 syscall_restart_forbid();
-            return -LINUX_EINTR;
+            ret = -LINUX_EINTR;
+            break;
         }
 
         /* If a non-waited, guest-visible signal is pending, return -EINTR.
@@ -2398,39 +2628,81 @@ int64_t signal_rt_sigtimedwait(guest_t *g,
             signal_claim_waking_locked(
                 atomic_load_explicit(blocked, memory_order_relaxed) | mask) !=
             0;
-        pthread_mutex_unlock(&sig_lock);
         if (interrupt) {
+            pthread_mutex_unlock(&sig_lock);
             if (has_timeout)
                 syscall_restart_forbid();
-            return -LINUX_EINTR;
+            ret = -LINUX_EINTR;
+            break;
         }
 
-        /* Sleep one chunk, then recheck. */
-        int64_t sleep_ns =
-            has_timeout ? (remaining_ns < SIGWAIT_CHUNK_NS ? remaining_ns
-                                                           : SIGWAIT_CHUNK_NS)
-                        : SIGWAIT_CHUNK_NS;
-        struct timespec req = {
-            .tv_sec = sleep_ns / 1000000000LL,
-            .tv_nsec = sleep_ns % 1000000000LL,
-        };
-        struct timespec rem = {0};
-        if (nanosleep(&req, &rem) < 0) {
-            /* Host EINTR: account for time already slept. */
-            int64_t slept =
-                sleep_ns - (rem.tv_sec * 1000000000LL + rem.tv_nsec);
-            if (slept < 0)
-                slept = 0;
-            if (has_timeout)
-                remaining_ns -= slept;
-            /* Recheck immediately (will catch deliverable signal). */
-            continue;
+        /* Recheck periodically for realtime clock changes and missed wakes. */
+        int64_t sleep_ns = has_timeout && remaining_ns < SIGWAIT_IDLE_NS
+                               ? remaining_ns
+                               : SIGWAIT_IDLE_NS;
+        for (int i = 0; i < POSIX_TIMER_MAX; i++) {
+            const guest_posix_timer_t *timer = &posix_timers[i];
+
+            if (!timer->used || !timer->signum)
+                continue;
+
+            /* A fired timer parked behind a pending signal retries its enqueue
+             * only when a check runs after that signal is consumed, and the
+             * consumer may be another thread or a different signal source, so
+             * poll at the old 1 ms rate while one exists.
+             */
+            if (timer->notification == POSIX_TIMER_WAITING &&
+                sleep_ns > SIGWAIT_WAITING_NS)
+                sleep_ns = SIGWAIT_WAITING_NS;
+
+            /* A queued timer's later expiries only add overruns, which the next
+             * check folds in; waking per period for them is pure cost.
+             */
+            if (!timer->expiry_ns || timer->notification == POSIX_TIMER_QUEUED)
+                continue;
+            int64_t now = posix_timer_now(timer->host_clock);
+            int64_t until = timer->expiry_ns > now ? timer->expiry_ns - now : 0;
+            if (until < sleep_ns)
+                sleep_ns = until;
         }
-        if (has_timeout)
-            remaining_ns -= sleep_ns;
+
+        /* ITIMER_REAL is advanced by the check at the top of the loop, which
+         * nothing else runs while this thread is parked, so bound the park by
+         * its expiry the same way. Once SIGALRM is pending, later periods
+         * coalesce into it, so they are not worth a wake. The seconds test
+         * keeps the nanosecond conversion in range for a far-off expiry.
+         */
+        if (atomic_load_explicit(&guest_itimer.active, memory_order_acquire) &&
+            !(self_pending_locked() & sig_bit(LINUX_SIGALRM))) {
+            struct timeval now = monotonic_now();
+            int64_t until = 0;
+            if (timeval_cmp(&guest_itimer.expiry, &now) > 0) {
+                struct timeval d = timeval_sub(&guest_itimer.expiry, &now);
+                until = d.tv_sec > sleep_ns / NSEC_PER_SEC
+                            ? sleep_ns
+                            : (int64_t) d.tv_sec * NSEC_PER_SEC +
+                                  d.tv_usec * 1000LL;
+            }
+            if (until < sleep_ns)
+                sleep_ns = until;
+        }
+        pthread_mutex_unlock(&sig_lock);
+        wakeup_wait_ns(sleep_ns, counter);
+
+        /* Charge the time that actually passed: the wake is process-wide and
+         * the park may return spuriously.
+         */
+        if (has_timeout) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            remaining_ns = timeout_ns - ((int64_t) (now.tv_sec - start.tv_sec) *
+                                             1000000000LL +
+                                         (now.tv_nsec - start.tv_nsec));
+        }
     }
 
-#undef SIGWAIT_CHUNK_NS
+    atomic_fetch_sub_explicit(&sigwait_parked, 1, memory_order_seq_cst);
+    return ret;
 }
 
 
@@ -2708,6 +2980,106 @@ void signal_publish_live_x8(hv_vcpu_t vcpu, const guest_t *g)
     shim_publish_frame_x8(vcpu, g, vcpu_get_gpr(vcpu, 8));
 }
 
+/* Fill the rt_sigframe for delivering @signum: siginfo from the pending fault
+ * or the queued RT metadata, a ucontext carrying a fresh SROP cookie (also
+ * returned in *cookie_out) and the mask rt_sigreturn must restore, the saved
+ * register file, the extended context chain, and the thread's altstack
+ * description. Consumes the pending fault and the sigsuspend saved mask, so it
+ * runs once per delivery, after the vCPU state has been captured.
+ */
+static void signal_build_frame(hv_vcpu_t vcpu,
+                               int signum,
+                               signal_rt_info_t rt_info,
+                               const uint64_t saved_regs[31],
+                               uint64_t saved_sp,
+                               uint64_t saved_pc,
+                               uint64_t saved_pstate,
+                               linux_rt_sigframe_t *frame,
+                               uint64_t *cookie_out)
+{
+    _Atomic uint64_t *blocked = thread_blocked_ptr();
+    uint64_t *saved_ptr = thread_saved_blocked_ptr();
+    bool *valid_ptr = thread_saved_valid_ptr();
+
+    memset(frame, 0, sizeof(*frame));
+
+    /* siginfo: fault signals use si_code/si_addr from pending_fault; queued RT
+     * signals preserve sender metadata and sigval.
+     */
+    frame->info.si_signo = signum;
+    if (pending_fault.valid) {
+        frame->info.si_code = pending_fault.si_code;
+
+        /* si_addr overlaps si_pid/si_uid at offset 16 in the siginfo union. On
+         * aarch64-linux, si_addr is a 64-bit pointer occupying both int32_t
+         * fields. Write it via memcpy to avoid strict aliasing.
+         */
+        memcpy(&frame->info.si_pid, &pending_fault.addr, 8);
+    } else {
+        frame->info.si_code = rt_info.si_code;
+        frame->info.si_pid = rt_info.si_pid;
+        frame->info.si_uid = (int32_t) rt_info.si_uid;
+        frame->info.si_value = rt_info.si_ptr;
+    }
+
+    /* ucontext: embed a per-delivery cookie in uc_flags for SROP validation.
+     * rt_sigreturn checks this before restoring state. Low priority (guest is
+     * same trust domain) but prevents accidental frame corruption from
+     * redirecting execution.
+     */
+    uint64_t cookie;
+    arc4random_buf(&cookie, sizeof(cookie));
+    cookie |=
+        1; /* Ensure nonzero because zero uc_flags means uncookied frame */
+    frame->uc.uc_flags = cookie;
+    *cookie_out = cookie;
+    frame->uc.uc_link = 0;
+
+    /* If delivering from sigsuspend, store the ORIGINAL blocked mask so
+     * rt_sigreturn restores it (not the temporary sigsuspend mask).
+     */
+    if (*valid_ptr) {
+        frame->uc.uc_sigmask = *saved_ptr;
+        *valid_ptr = false;
+    } else {
+        frame->uc.uc_sigmask =
+            atomic_load_explicit(blocked, memory_order_relaxed);
+    }
+
+    /* sigcontext: save all registers. fault_address: for synchronous faults
+     * (BRK, segfault), set to the faulting address; for asynchronous signals,
+     * zero. frame_esr: raw ESR_EL1 for the extended context chain. SIGTRAP
+     * handlers read this to determine the BRK immediate value.
+     */
+    uint64_t frame_esr = 0;
+    if (pending_fault.valid) {
+        frame->uc.uc_mcontext.fault_address = pending_fault.addr;
+        frame_esr = pending_fault.esr;
+        pending_fault.valid = false; /* Consume (one-shot) */
+    }
+
+    memcpy(frame->uc.uc_mcontext.regs, saved_regs, 31 * sizeof(uint64_t));
+    frame->uc.uc_mcontext.sp = saved_sp;
+    frame->uc.uc_mcontext.pc = saved_pc;
+    frame->uc.uc_mcontext.pstate = saved_pstate;
+
+    /* Extended context chain in __reserved area (FPSIMD + optional ESR). The
+     * ESR context lets signal handlers read the exception syndrome (e.g., BRK
+     * immediate from ESR ISS[15:0]) to determine trap type.
+     */
+    build_sigcontext_reserved(frame->uc.uc_mcontext.__reserved, frame_esr,
+                              vcpu);
+
+    /* Save the per-thread altstack info in uc_stack for gdb/tools */
+    thread_entry_t *thr = current_thread;
+    frame->uc.uc_stack.ss_sp = thr ? thr->altstack_sp : 0;
+    frame->uc.uc_stack.ss_flags = thr ? thr->altstack_flags : LINUX_SS_DISABLE;
+    frame->uc.uc_stack._pad = 0;
+    frame->uc.uc_stack.ss_size = thr ? thr->altstack_size : 0;
+    if (thr && thr->on_altstack)
+        frame->uc.uc_stack.ss_flags |= LINUX_SS_ONSTACK;
+}
+
 /* Build and install the rt_sigframe for `signum` on the current thread, with
  * sig_lock held on entry and released on every return path. Shared by
  * signal_deliver() (signal selected from the process-wide pending set) and
@@ -2725,8 +3097,6 @@ static int deliver_signal_locked(hv_vcpu_t vcpu,
                                  int *exit_code)
 {
     _Atomic uint64_t *blocked = thread_blocked_ptr();
-    uint64_t *saved_ptr = thread_saved_blocked_ptr();
-    bool *valid_ptr = thread_saved_valid_ptr();
 
     /* signum is 1..64 from the caller; the static analyzer cannot see the
      * bound, so gate the array access defensively.
@@ -2861,81 +3231,10 @@ static int deliver_signal_locked(hv_vcpu_t vcpu,
 
     /* 2. Build the rt_sigframe */
     linux_rt_sigframe_t frame;
-    memset(&frame, 0, sizeof(frame));
-
-    /* siginfo: fault signals use si_code/si_addr from pending_fault; queued RT
-     * signals preserve sender metadata and sigval.
-     */
-    frame.info.si_signo = signum;
-    if (pending_fault.valid) {
-        frame.info.si_code = pending_fault.si_code;
-
-        /* si_addr overlaps si_pid/si_uid at offset 16 in the siginfo union. On
-         * aarch64-linux, si_addr is a 64-bit pointer occupying both int32_t
-         * fields. Write it via memcpy to avoid strict aliasing.
-         */
-        memcpy(&frame.info.si_pid, &pending_fault.addr, 8);
-    } else {
-        frame.info.si_code = rt_info.si_code;
-        frame.info.si_pid = rt_info.si_pid;
-        frame.info.si_uid = (int32_t) rt_info.si_uid;
-        frame.info.si_value = rt_info.si_ptr;
-    }
-
-    /* ucontext: embed a per-delivery cookie in uc_flags for SROP validation.
-     * rt_sigreturn checks this before restoring state. Low priority (guest is
-     * same trust domain) but prevents accidental frame corruption from
-     * redirecting execution.
-     */
     uint64_t cookie;
-    arc4random_buf(&cookie, sizeof(cookie));
-    cookie |=
-        1; /* Ensure nonzero because zero uc_flags means uncookied frame */
-    frame.uc.uc_flags = cookie;
-    frame.uc.uc_link = 0;
-
-    /* If delivering from sigsuspend, store the ORIGINAL blocked mask so
-     * rt_sigreturn restores it (not the temporary sigsuspend mask).
-     */
-    if (*valid_ptr) {
-        frame.uc.uc_sigmask = *saved_ptr;
-        *valid_ptr = false;
-    } else {
-        frame.uc.uc_sigmask =
-            atomic_load_explicit(blocked, memory_order_relaxed);
-    }
-
-    /* sigcontext: save all registers. fault_address: for synchronous faults
-     * (BRK, segfault), set to the faulting address; for asynchronous signals,
-     * zero. frame_esr: raw ESR_EL1 for the extended context chain. SIGTRAP
-     * handlers read this to determine the BRK immediate value.
-     */
-    uint64_t frame_esr = 0;
-    if (pending_fault.valid) {
-        frame.uc.uc_mcontext.fault_address = pending_fault.addr;
-        frame_esr = pending_fault.esr;
-        pending_fault.valid = false; /* Consume (one-shot) */
-    }
-
-    memcpy(frame.uc.uc_mcontext.regs, saved_regs, sizeof(saved_regs));
-    frame.uc.uc_mcontext.sp = saved_sp;
-    frame.uc.uc_mcontext.pc = saved_pc;
-    frame.uc.uc_mcontext.pstate = saved_pstate;
-
-    /* Extended context chain in __reserved area (FPSIMD + optional ESR). The
-     * ESR context lets signal handlers read the exception syndrome (e.g., BRK
-     * immediate from ESR ISS[15:0]) to determine trap type.
-     */
-    build_sigcontext_reserved(frame.uc.uc_mcontext.__reserved, frame_esr, vcpu);
-
-    /* Save the per-thread altstack info in uc_stack for gdb/tools */
+    signal_build_frame(vcpu, signum, rt_info, saved_regs, saved_sp, saved_pc,
+                       saved_pstate, &frame, &cookie);
     thread_entry_t *thr = current_thread;
-    frame.uc.uc_stack.ss_sp = thr ? thr->altstack_sp : 0;
-    frame.uc.uc_stack.ss_flags = thr ? thr->altstack_flags : LINUX_SS_DISABLE;
-    frame.uc.uc_stack._pad = 0;
-    frame.uc.uc_stack.ss_size = thr ? thr->altstack_size : 0;
-    if (thr && thr->on_altstack)
-        frame.uc.uc_stack.ss_flags |= LINUX_SS_ONSTACK;
 
     /* 3. Determine stack for signal frame: use altstack if SA_ONSTACK is set,
      * an altstack is configured, and the thread is not already on it. Across
@@ -3041,7 +3340,8 @@ static int deliver_signal_locked(hv_vcpu_t vcpu,
      * thread and, before its pthread exists, the parent that cloned it, so the
      * two can never overlap.
      */
-    uint64_t new_blocked = atomic_load_explicit(blocked, memory_order_relaxed);
+    uint64_t old_blocked = atomic_load_explicit(blocked, memory_order_relaxed);
+    uint64_t new_blocked = old_blocked;
     if (!(act->sa_flags & LINUX_SA_NODEFER))
         new_blocked |= sig_bit(signum);
     new_blocked |= act->sa_mask;
@@ -3057,7 +3357,12 @@ static int deliver_signal_locked(hv_vcpu_t vcpu,
     if (act->sa_flags & LINUX_SA_RESETHAND) {
         act->sa_handler = LINUX_SIG_DFL;
         act->sa_flags &= ~LINUX_SA_SIGINFO;
+        if (signum == LINUX_SIGCHLD) {
+            sigchld_disp_refresh_locked();
+            signal_sigchld_republish();
+        }
     }
+    sigchld_mask_changed(old_blocked, new_blocked);
 
     /* If delivery happens while returning from the syscall HVC path, the shim
      * still has the interrupted syscall frame on its EL1 stack. Tell it to drop
@@ -3248,6 +3553,7 @@ int signal_deliver_fault(hv_vcpu_t vcpu, guest_t *g, int signum, int *exit_code)
              */
             atomic_store_explicit(blocked, cur & ~sig_bit(signum),
                                   memory_order_release);
+            sigchld_mask_changed(cur, cur & ~sig_bit(signum));
         }
     }
 
@@ -3359,7 +3665,9 @@ int signal_rt_sigreturn(hv_vcpu_t vcpu, guest_t *g)
      */
     uint64_t restored_mask = frame.uc.uc_sigmask &
                              ~(sig_bit(LINUX_SIGKILL) | sig_bit(LINUX_SIGSTOP));
+    uint64_t old_mask = atomic_load_explicit(blocked, memory_order_relaxed);
     atomic_store_explicit(blocked, restored_mask, memory_order_release);
+    sigchld_mask_changed(old_mask, restored_mask);
     if (current_thread) {
         uint64_t restored_sp = frame.uc.uc_mcontext.sp;
         if (current_thread->altstack_sp &&
