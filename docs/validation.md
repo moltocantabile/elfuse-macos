@@ -15,7 +15,15 @@ The merged runtime was built and run on Apple Silicon. The comparison spans 74 u
 
 The fork IPC header now carries the relocated executable and writable arena bases and the end of the premapped heap. A distinct protocol identifier rejects helpers from builds using the old layout.
 
-One exploratory x86-64 ELF with a zero-file-size writable segment starting partway into a page exited with status 139 on both the pre-merge and merged runtimes. The fork/exec test above uses a conventional initialized data segment followed by BSS. Verification covered the listed checks. The full upstream matrix and performance benchmarks were not run.
+The fork/exec test above used an initialized data segment followed by BSS. An x86-64 ELF with a writable BSS-only segment starting partway into a page exited with status 139 on both builds. The fix below covers that layout.
+
+## Unaligned x86-64 BSS fix, 2026-12-02
+
+Rosetta skipped the leading partial page of a writable ELF segment with no file data. elfuse now aligns that segment down in a temporary copy used by Rosetta. The original file and its segment end are preserved.
+
+- `make test-rosetta-bss` checks zero initialization and writes at both ends of a segment that starts within a page. It exercises single-page and multi-page segments, `execve`, and temporary-file cleanup. The single-page case exited with status 133 before the fix.
+- The original 320 MiB layout passed direct launch, fork and child re-exec with TSO and sparse zeroing enabled.
+- The Rosetta CLI, high-address mmap fixtures, ELF header, guest environment and fork IPC checks passed.
 
 ## Extraction, 2026-12-01
 

@@ -27,6 +27,7 @@
 #pragma once
 
 #include <Hypervisor/Hypervisor.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -211,3 +212,14 @@ int rosetta_finalize(guest_t *g,
                      const char ***out_argv,
                      uint64_t *out_vdso_addr,
                      int *out_execfd);
+
+/* Prepare a copy when a writable BSS-only segment starts inside a guest page.
+ * Pass the already open ELF fd (with a private file offset), or -1 to open
+ * source_path only if a copy is needed. Return -1 with errno on failure.
+ * On success a nonempty staged_path belongs to the caller until finalize
+ * takes ownership. An empty path means the original image can be used.
+ */
+int rosetta_stage_bss(const elf_info_t *info,
+                      const char *source_path,
+                      int source_fd,
+                      char staged_path[PATH_MAX]);

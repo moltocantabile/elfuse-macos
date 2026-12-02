@@ -755,9 +755,11 @@ int main(int argc, char **argv)
     forkipc_set_timeout(opt.timeout_sec);
 
     /* Fork-child mode: receive VM state over IPC and run */
-    if (opt.fork_child_fd >= 0)
-        return fork_child_main(opt.fork_child_fd, opt.vfork_notify_fd,
-                               opt.verbose, opt.timeout_sec);
+    if (opt.fork_child_fd >= 0) {
+        exit_code = fork_child_main(opt.fork_child_fd, opt.vfork_notify_fd,
+                                    opt.verbose, opt.timeout_sec);
+        goto cleanup;
+    }
 
     /* Before runtime_set_process_title clobbers the argv block env_overrides
      * borrows from, and before --create-sysroot would provision a sparsebundle

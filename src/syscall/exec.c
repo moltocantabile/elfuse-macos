@@ -1369,6 +1369,8 @@ static void exec_enter_rosetta_image(hv_vcpu_t vcpu,
                                      unsigned int shim_size)
 {
     if (guest_cpu_requires_tso() && !guest_cpu_set_tso(vcpu, true)) {
+        if (owned_rosetta_temp)
+            unlink(owned_rosetta_temp);
         log_fatal("execve: required TSO is unavailable for %s", path);
         exit(125);
     }
@@ -1736,7 +1738,7 @@ static int64_t exec_validate_image(guest_t *g,
  * children it does not wait for are counted here. Does not return when anything
  * survives.
  */
-static void exec_require_no_survivors(int survivors)
+static void exec_require_no_survivors(int survivors, const char *staged_bss)
 {
     /* The refusal above is a snapshot: a sibling could have created a CLONE_VM
      * child in the window between it and here. de_thread neither reaps nor
@@ -1752,6 +1754,8 @@ static void exec_require_no_survivors(int survivors)
          * the only safe answer is the same diagnosed exit the other post-reset
          * failures take.
          */
+        if (staged_bss[0])
+            unlink(staged_bss);
         log_fatal(
             "execve failed after point of no return: "
             "%d guest thread(s) survived de_thread",
@@ -2256,6 +2260,13 @@ int64_t sys_execve(hv_vcpu_t vcpu,
     if (err < 0)
         goto fail;
 
+    char staged_bss[PATH_MAX] = "";
+    if (target_is_rosetta &&
+        rosetta_stage_bss(&elf_info, c.path_host, c.exec_fd, staged_bss) < 0) {
+        err = linux_errno();
+        goto fail;
+    }
+
     /* Past pre-PNR validation. Fall through to point of no return. The fail
      * label below handles all pre-PNR error paths.
      */
@@ -2282,7 +2293,7 @@ int64_t sys_execve(hv_vcpu_t vcpu,
     int survivors = thread_exec_de_thread();
     mmap_lock_acquire();
 
-    exec_require_no_survivors(survivors);
+    exec_require_no_survivors(survivors, staged_bss);
 
     exec_commit_credentials(g, enter_fakeroot, new_euid, new_egid);
 
@@ -2325,7 +2336,10 @@ int64_t sys_execve(hv_vcpu_t vcpu,
          * re-discriminating which buffer was selected.
          */
         const char *owned_rosetta_temp = NULL;
-        if (c.path_host == c.path_host_buf && c.path_host_temp) {
+        if (staged_bss[0]) {
+            c.path_host = staged_bss;
+            owned_rosetta_temp = staged_bss;
+        } else if (c.path_host == c.path_host_buf && c.path_host_temp) {
             owned_rosetta_temp = c.path_host_buf;
             c.path_host_temp = false;
         } else if (c.path_host == c.interp_host_buf && c.interp_host_temp) {

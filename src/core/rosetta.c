@@ -20,6 +20,7 @@
 
 #include "core/rosetta.h"
 
+#include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
@@ -372,6 +373,116 @@ int rosetta_prepare(guest_t *g,
 
     result->entry_point = ri->entry;
     return 0;
+}
+
+static uint64_t bss_page_prefix(uint64_t vaddr,
+                                uint64_t filesz,
+                                uint64_t memsz,
+                                int flags)
+{
+    if (filesz != 0 || memsz == 0 || !(flags & PF_W))
+        return 0;
+    return vaddr & (GUEST_PAGE_SIZE - 1);
+}
+
+/* Rosetta rounds the anonymous part of a PT_LOAD up to the next page even
+ * when the segment has no file data to supply the first page. Describe the
+ * whole page as BSS, as Linux does, keeping the segment end and all code and
+ * data addresses intact. Only the private copy's program headers are edited.
+ */
+static int rosetta_align_bss_headers(int fd)
+{
+    struct stat st;
+    elf64_ehdr_t ehdr;
+    if (fstat(fd, &st) < 0)
+        return -1;
+    if (lseek(fd, 0, SEEK_SET) < 0 ||
+        read_all(fd, &ehdr, sizeof(ehdr), true) < 0)
+        return -1;
+    size_t table_size = (size_t) ehdr.e_phnum * ehdr.e_phentsize;
+    if (memcmp(ehdr.e_ident, "\177ELF", 4) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB || ehdr.e_machine != EM_X86_64 ||
+        ehdr.e_phentsize < sizeof(elf64_phdr_t) || table_size == 0 ||
+        table_size > ELF_PHDR_TABLE_MAX || ehdr.e_phoff < sizeof(ehdr) ||
+        ehdr.e_phoff > (uint64_t) st.st_size ||
+        table_size > (uint64_t) st.st_size - ehdr.e_phoff) {
+        errno = ENOEXEC;
+        return -1;
+    }
+
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        off_t pos = (off_t) (ehdr.e_phoff + (size_t) i * ehdr.e_phentsize);
+        elf64_phdr_t ph;
+        if (lseek(fd, pos, SEEK_SET) < 0 ||
+            read_all(fd, &ph, sizeof(ph), true) < 0)
+            return -1;
+        if (ph.p_type != PT_LOAD)
+            continue;
+        uint64_t prefix =
+            bss_page_prefix(ph.p_vaddr, ph.p_filesz, ph.p_memsz, ph.p_flags);
+        if (prefix == 0)
+            continue;
+        if (ph.p_memsz > UINT64_MAX - ph.p_vaddr) {
+            errno = ENOEXEC;
+            return -1;
+        }
+        ph.p_vaddr -= prefix;
+        ph.p_offset = ALIGN_DOWN(ph.p_offset, GUEST_PAGE_SIZE);
+        ph.p_memsz += prefix;
+        if (lseek(fd, pos, SEEK_SET) < 0 || write_all(fd, &ph, sizeof(ph)) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+int rosetta_stage_bss(const elf_info_t *info,
+                      const char *source_path,
+                      int source_fd,
+                      char staged_path[PATH_MAX])
+{
+    staged_path[0] = '\0';
+    int i;
+    for (i = 0; i < info->num_segments; i++) {
+        const elf_segment_t *s = &info->segments[i];
+        if (bss_page_prefix(s->gpa, s->filesz, s->memsz, s->flags))
+            break;
+    }
+    if (i == info->num_segments)
+        return 0;
+
+    char temp_path[PATH_MAX];
+    if (elfuse_tmp_pattern(temp_path, sizeof(temp_path), "rosetta-bss") < 0)
+        return -1;
+    bool close_source = source_fd < 0;
+    if (close_source) {
+        source_fd = open(source_path, O_RDONLY | O_CLOEXEC);
+        if (source_fd < 0)
+            return -1;
+    }
+
+    int fd = mkstemp(temp_path);
+    int rc = -1;
+    int saved_errno = errno;
+    if (fd >= 0) {
+        if (fd_set_cloexec(fd) == 0 && lseek(source_fd, 0, SEEK_SET) == 0 &&
+            fcopyfile(source_fd, fd, NULL, COPYFILE_DATA) == 0)
+            rc = rosetta_align_bss_headers(fd);
+        saved_errno = errno;
+        if (close(fd) < 0 && rc == 0) {
+            rc = -1;
+            saved_errno = errno;
+        }
+        if (rc == 0)
+            str_copy_trunc(staged_path, temp_path, PATH_MAX);
+        else
+            unlink(temp_path);
+    }
+    if (close_source)
+        close(source_fd);
+    if (rc < 0)
+        errno = saved_errno;
+    return rc;
 }
 
 int rosetta_finalize(guest_t *g,
